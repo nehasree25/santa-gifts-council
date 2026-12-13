@@ -40,6 +40,7 @@ from app.routers.recommendation import (
     get_elf_service,
     get_santa_service,
 )
+from app.routers.history import get_history_santa_service
 from app.schemas.recommendation import (
     DebateEntry,
     GiftRecommendation,
@@ -60,6 +61,7 @@ from app.services.groq_service import (
     GroqRequestError,
     GroqRequestRejectedError,
     GroqService,
+    GroqTimeoutError,
     GroqTokenLimitError,
 )
 from app.services.prompt_templates import ELF_SYSTEM_PROMPTS
@@ -677,7 +679,9 @@ class SantaServiceTests(unittest.IsolatedAsyncioTestCase):
         ]
         invalid_verdict = make_santa_verdict_content(recommendations)
         invalid_verdict["winning_gift_name"] = "Invented Fourth Gift"
-        groq = QueuedCompletionGroq([invalid_verdict, invalid_verdict])
+        groq = QueuedCompletionGroq(
+            [invalid_verdict, invalid_verdict, invalid_verdict]
+        )
 
         with self.assertRaises(SantaVerdictError):
             await SantaService(groq).select_winner(
@@ -687,7 +691,43 @@ class SantaServiceTests(unittest.IsolatedAsyncioTestCase):
                 {"practical": 11, "sentimental": 12, "chaotic": 13},
             )
 
-        self.assertEqual(len(groq.calls), 2)
+        self.assertEqual(len(groq.calls), 3)
+
+    async def test_santa_retries_transient_groq_failures(self) -> None:
+        recommendations = [
+            GiftRecommendation.model_validate(
+                make_recommendation(elf_type, f"{elf_type.title()} Gift")
+            )
+            for elf_type in ELF_TYPES
+        ]
+        verdict_content = make_santa_verdict_content(recommendations)
+
+        class TransientFailureThenSuccess:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            async def complete_chat(
+                self,
+                *,
+                system_prompt: str,
+                user_prompt: str,
+                temperature: float,
+            ) -> str:
+                self.calls += 1
+                if self.calls == 1:
+                    raise GroqTimeoutError
+                return json.dumps(verdict_content)
+
+        groq = TransientFailureThenSuccess()
+        verdict = await SantaService(groq).select_winner(
+            make_request(),
+            recommendations,
+            make_debate_entries(recommendations),
+            {"practical": 11, "sentimental": 12, "chaotic": 13},
+        )
+
+        self.assertEqual(verdict.winning_elf, "sentimental")
+        self.assertEqual(groq.calls, 2)
 
 
 class GiftSuggestionMigrationTests(unittest.TestCase):
@@ -950,6 +990,82 @@ class RecommendationEndpointTests(unittest.TestCase):
             database.commit()
             saved_selection = database.scalar(select(GiftSelection))
             self.assertEqual(saved_selection.suggestion.gift_name, "Sentimental Gift")
+
+    def test_retry_saves_missing_verdict_for_owned_history(self) -> None:
+        created = self.create_recommendation()
+        session_id = created.json()["session_id"]
+        with self.session_factory() as database:
+            database.query(SantaVerdictRecord).filter_by(
+                session_id=session_id
+            ).delete()
+            database.commit()
+
+        class RetrySantaService:
+            calls = 0
+
+            async def select_winner(
+                self,
+                recipient: RecommendationRequest,
+                recommendations: list[GiftRecommendation],
+                debate: list[DebateEntry],
+                gift_ids_by_elf: dict[str, int],
+            ) -> SantaVerdict:
+                self.calls += 1
+                return SantaVerdict(
+                    **make_santa_verdict_content(recommendations),
+                    winning_gift_id=gift_ids_by_elf["sentimental"],
+                )
+
+        retry_santa = RetrySantaService()
+        app.dependency_overrides[get_history_santa_service] = lambda: retry_santa
+        url = (
+            f"/api/gifts/history/{BROWSER_SESSION_A}/{session_id}"
+            "/verdict/retry"
+        )
+
+        response = self.client.post(url)
+        repeated_response = self.client.post(url)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["santa_verdict"]["winning_elf"], "sentimental")
+        self.assertEqual(repeated_response.status_code, 200)
+        self.assertEqual(retry_santa.calls, 1)
+        with self.session_factory() as database:
+            self.assertEqual(
+                database.scalar(
+                    select(func.count())
+                    .select_from(SantaVerdictRecord)
+                    .where(SantaVerdictRecord.session_id == session_id)
+                ),
+                1,
+            )
+
+    def test_retry_verdict_respects_browser_session_ownership(self) -> None:
+        created = self.create_recommendation()
+        session_id = created.json()["session_id"]
+        response = self.client.post(
+            f"/api/gifts/history/{BROWSER_SESSION_B}/{session_id}/verdict/retry"
+        )
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_retry_verdict_requires_a_complete_saved_debate(self) -> None:
+        created = self.create_recommendation()
+        session_id = created.json()["session_id"]
+        with self.session_factory() as database:
+            database.query(GiftDebateEntry).filter_by(
+                session_id=session_id
+            ).delete()
+            database.query(SantaVerdictRecord).filter_by(
+                session_id=session_id
+            ).delete()
+            database.commit()
+
+        response = self.client.post(
+            f"/api/gifts/history/{BROWSER_SESSION_A}/{session_id}/verdict/retry"
+        )
+
+        self.assertEqual(response.status_code, 409)
 
     def test_invalid_budget_is_rejected_before_service_call(self) -> None:
         response = self.client.post(

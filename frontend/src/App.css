@@ -405,7 +405,7 @@ main,
 .hero-decoration--board {
   top: 0;
   left: 0;
-  width: 104px;
+  width: 120px;
   animation: sign-float 8.5s ease-in-out infinite;
 }
 
@@ -1222,6 +1222,18 @@ main,
   color: var(--muted);
   font-size: 11px;
   line-height: 1.65;
+}
+
+.verdict-retry-actions {
+  display: grid;
+  justify-items: start;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.verdict-unavailable .verdict-retry-error {
+  margin: 0;
+  color: var(--berry);
 }
 
 .recommendations-section,

@@ -4,6 +4,7 @@ import {
   createRecommendations,
   getGiftHistory,
   getGiftHistoryDetail,
+  retryGiftHistoryVerdict,
 } from './services/api'
 import { getBrowserSessionId } from './services/session'
 import type {
@@ -267,11 +268,17 @@ function CouncilResults({
   onNewCouncil,
   historyMode = false,
   onBack,
+  onRetryVerdict,
+  retryingVerdict = false,
+  retryVerdictError = '',
 }: {
   result: CouncilResult
   onNewCouncil: () => void
   historyMode?: boolean
   onBack?: () => void
+  onRetryVerdict?: (sessionId: number) => void
+  retryingVerdict?: boolean
+  retryVerdictError?: string
 }) {
   const recipient = 'recipient' in result ? result.recipient : result
   const verdict = result.santa_verdict
@@ -322,6 +329,23 @@ function CouncilResults({
               The saved response does not contain Santa&apos;s verdict. The recommendations
               below are still here for you to review.
             </p>
+            {result.debate.length === 3 && onRetryVerdict && (
+              <div className="verdict-retry-actions">
+                {retryVerdictError && (
+                  <p className="verdict-retry-error" role="alert">
+                    {retryVerdictError}
+                  </p>
+                )}
+                <button
+                  className="button button--light"
+                  type="button"
+                  disabled={retryingVerdict}
+                  onClick={() => onRetryVerdict(result.session_id)}
+                >
+                  {retryingVerdict ? 'Asking Santa again…' : 'Retry Santa verdict'}
+                </button>
+              </div>
+            )}
           </div>
         </section>
       )}
@@ -490,6 +514,8 @@ function App() {
   const [isLoadingHistory, setIsLoadingHistory] = useState(false)
   const [isLoadingMore, setIsLoadingMore] = useState(false)
   const [isLoadingDetail, setIsLoadingDetail] = useState(false)
+  const [isRetryingVerdict, setIsRetryingVerdict] = useState(false)
+  const [retryVerdictError, setRetryVerdictError] = useState('')
   const [recipientName, setRecipientName] = useState('')
   const [relationship, setRelationship] = useState('')
   const [interestInput, setInterestInput] = useState('')
@@ -500,6 +526,7 @@ function App() {
   const submitLock = useRef(false)
   const historyLock = useRef(false)
   const detailLock = useRef(false)
+  const verdictRetryLock = useRef(false)
   const paginationLock = useRef(false)
 
   const startNewCouncil = () => {
@@ -568,6 +595,7 @@ function App() {
     setScreen('history-detail')
     setDetail(null)
     setHistoryError('')
+    setRetryVerdictError('')
     setIsLoadingDetail(true)
     try {
       const savedDetail = await getGiftHistoryDetail(browserSessionId, sessionId)
@@ -579,6 +607,49 @@ function App() {
     } finally {
       setIsLoadingDetail(false)
       detailLock.current = false
+    }
+  }
+
+  const retryVerdict = async (sessionId: number) => {
+    if (verdictRetryLock.current) return
+    verdictRetryLock.current = true
+    setIsRetryingVerdict(true)
+    setRetryVerdictError('')
+    try {
+      const updatedDetail = await retryGiftHistoryVerdict(
+        browserSessionId,
+        sessionId,
+      )
+      setDetail(updatedDetail)
+      setResult((current) =>
+        current?.session_id === sessionId ? updatedDetail : current,
+      )
+      setHistory((current) =>
+        current
+          ? {
+              ...current,
+              items: current.items.map((item) =>
+                item.session_id === sessionId && updatedDetail.santa_verdict
+                  ? {
+                      ...item,
+                      winning_elf: updatedDetail.santa_verdict.winning_elf,
+                      winning_gift_name:
+                        updatedDetail.santa_verdict.winning_gift_name,
+                    }
+                  : item,
+              ),
+            }
+          : current,
+      )
+    } catch (error) {
+      setRetryVerdictError(
+        error instanceof Error
+          ? error.message
+          : 'Santa could not generate a verdict. Please try again.',
+      )
+    } finally {
+      setIsRetryingVerdict(false)
+      verdictRetryLock.current = false
     }
   }
 
@@ -827,7 +898,13 @@ function App() {
         )}
 
         {screen === 'results' && result && (
-          <CouncilResults result={result} onNewCouncil={startNewCouncil} />
+          <CouncilResults
+            result={result}
+            onNewCouncil={startNewCouncil}
+            onRetryVerdict={retryVerdict}
+            retryingVerdict={isRetryingVerdict}
+            retryVerdictError={retryVerdictError}
+          />
         )}
 
         {screen === 'history' && (
@@ -858,6 +935,9 @@ function App() {
                 onNewCouncil={startNewCouncil}
                 historyMode
                 onBack={() => setScreen('history')}
+                onRetryVerdict={retryVerdict}
+                retryingVerdict={isRetryingVerdict}
+                retryVerdictError={retryVerdictError}
               />
             )}
           </>

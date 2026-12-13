@@ -106,3 +106,13 @@ export function getGiftHistoryDetail(
     `/api/gifts/history/${encodeURIComponent(browserSessionId)}/${sessionId}`,
   )
 }
+
+export function retryGiftHistoryVerdict(
+  browserSessionId: string,
+  sessionId: number,
+): Promise<GiftHistoryDetail> {
+  return request(
+    `/api/gifts/history/${encodeURIComponent(browserSessionId)}/${sessionId}/verdict/retry`,
+    { method: 'POST' },
+  )
+}

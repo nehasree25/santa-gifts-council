@@ -1,11 +1,13 @@
 """Read saved gift sessions and record a user's final gift selection."""
 
 import json
+import logging
 from datetime import datetime, timezone
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, load_only
 
 from app.database.connection import get_db
@@ -26,8 +28,26 @@ from app.schemas.gift import (
     GiftSelectionRequest,
     GiftSelectionResponse,
 )
+from app.schemas.recommendation import (
+    DebateEntry,
+    ElfType,
+    GiftRecommendation,
+    RecommendationRequest,
+)
+from app.services.groq_service import GroqServiceError
+from app.services.santa_service import (
+    SantaService,
+    SantaVerdictError,
+    santa_service,
+)
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/gifts", tags=["gift history"])
+
+
+def get_history_santa_service() -> SantaService:
+    """Provide the Santa judge for explicit history retries."""
+    return santa_service
 
 
 def _parse_interests(value: str | None) -> list[str] | None:
@@ -294,6 +314,177 @@ def get_gift_history_detail(
         santa_verdict=verdict,
         selection=selection,
     )
+
+
+@router.post(
+    "/history/{browser_session_id}/{session_id}/verdict/retry",
+    response_model=GiftHistoryDetail,
+)
+async def retry_gift_history_verdict(
+    browser_session_id: UUID,
+    session_id: int = Path(gt=0),
+    database: Session = Depends(get_db),
+    santa: SantaService = Depends(get_history_santa_service),
+) -> GiftHistoryDetail:
+    """Generate and save a missing verdict for a session owned by this browser."""
+    session = database.scalar(
+        select(GiftSession).where(
+            GiftSession.id == session_id,
+            GiftSession.browser_session_id == str(browser_session_id),
+        )
+    )
+    if session is None:
+        raise HTTPException(status_code=404, detail="Gift session not found.")
+
+    existing_verdict = database.scalar(
+        select(SantaVerdict).where(SantaVerdict.session_id == session.id)
+    )
+    if existing_verdict is not None:
+        return get_gift_history_detail(browser_session_id, session_id, database)
+
+    recipient_interests = _parse_interests(session.recipient_interests) or []
+    if not recipient_interests:
+        raise HTTPException(
+            status_code=409,
+            detail="This session does not have enough saved recipient details to retry.",
+        )
+
+    suggestion_rows = database.scalars(
+        select(GiftSuggestion)
+        .where(GiftSuggestion.session_id == session.id)
+        .order_by(GiftSuggestion.id)
+    ).all()
+    if len(suggestion_rows) != 3 or len({row.elf_type for row in suggestion_rows}) != 3:
+        raise HTTPException(
+            status_code=409,
+            detail="This session does not have three saved recommendations to judge.",
+        )
+
+    recommendations: list[GiftRecommendation] = []
+    gift_ids_by_elf: dict[ElfType, int] = {}
+    for row in suggestion_rows:
+        matched_interests = _parse_interests(row.matched_interests)
+        if not matched_interests or not row.why_it_is_special:
+            raise HTTPException(
+                status_code=409,
+                detail="This session is missing recommendation details needed for a retry.",
+            )
+        recommendation = GiftRecommendation.model_validate(
+            {
+                "elf_type": row.elf_type,
+                "gift_name": row.gift_name,
+                "description": row.description,
+                "estimated_price": row.estimated_price,
+                "reasoning": row.reasoning,
+                "matched_interests": matched_interests,
+                "why_it_is_special": row.why_it_is_special,
+            }
+        )
+        recommendations.append(recommendation)
+        gift_ids_by_elf[recommendation.elf_type] = row.id
+
+    debate_rows = database.execute(
+        select(
+            GiftDebateEntry.elf_type,
+            GiftDebateEntry.statement,
+            GiftSuggestion.gift_name.label("defending_gift"),
+            GiftDebateEntry.challenged_elf,
+            GiftDebateEntry.challenge_reason,
+        )
+        .join(GiftSuggestion, GiftSuggestion.id == GiftDebateEntry.defending_gift_id)
+        .where(GiftDebateEntry.session_id == session.id)
+        .order_by(GiftDebateEntry.id)
+    ).all()
+    if len(debate_rows) != 3 or len({row.elf_type for row in debate_rows}) != 3:
+        raise HTTPException(
+            status_code=409,
+            detail="This session does not have a complete saved debate to judge.",
+        )
+    debate = [
+        DebateEntry(
+            elf_type=row.elf_type,
+            statement=row.statement,
+            defending_gift=row.defending_gift,
+            challenged_elf=row.challenged_elf,
+            challenge_reason=row.challenge_reason,
+        )
+        for row in debate_rows
+    ]
+    recipient = RecommendationRequest(
+        recipient_name=session.recipient_name,
+        relationship=session.relationship,
+        recipient_interests=recipient_interests,
+        budget=session.budget,
+        currency=session.currency,
+        occasion=session.occasion,
+        additional_preferences=session.additional_preferences,
+        browser_session_id=browser_session_id,
+    )
+
+    try:
+        verdict = await santa.select_winner(
+            recipient,
+            recommendations,
+            debate,
+            gift_ids_by_elf,
+        )
+    except (SantaVerdictError, GroqServiceError) as error:
+        logger.warning(
+            "Santa verdict retry failed for session %s (%s)",
+            session.id,
+            type(error).__name__,
+        )
+        raise HTTPException(
+            status_code=502,
+            detail="Santa could not generate a verdict. Please try again.",
+        ) from None
+
+    database.add(
+        SantaVerdict(
+            session_id=session.id,
+            winning_gift_id=verdict.winning_gift_id,
+            winning_elf=verdict.winning_elf,
+            winning_gift_name=verdict.winning_gift_name,
+            verdict_title=verdict.verdict_title,
+            verdict_reasoning=verdict.verdict_reasoning,
+            why_this_gift_won=verdict.why_this_gift_won,
+            why_other_gifts_were_not_selected=[
+                reason.model_dump()
+                for reason in verdict.why_other_gifts_were_not_selected
+            ],
+            santa_message=verdict.santa_message,
+        )
+    )
+    try:
+        database.commit()
+    except IntegrityError as error:
+        database.rollback()
+        existing_verdict = database.scalar(
+            select(SantaVerdict).where(SantaVerdict.session_id == session.id)
+        )
+        if existing_verdict is None:
+            logger.error(
+                "Could not save retried Santa verdict for session %s (%s)",
+                session.id,
+                type(error).__name__,
+            )
+            raise HTTPException(
+                status_code=500,
+                detail="Santa's verdict could not be saved. Please try again.",
+            ) from None
+    except SQLAlchemyError as error:
+        database.rollback()
+        logger.error(
+            "Could not save retried Santa verdict for session %s (%s)",
+            session.id,
+            type(error).__name__,
+        )
+        raise HTTPException(
+            status_code=500,
+            detail="Santa's verdict could not be saved. Please try again.",
+        ) from None
+
+    return get_gift_history_detail(browser_session_id, session_id, database)
 
 
 @router.post(

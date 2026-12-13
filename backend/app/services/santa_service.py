@@ -16,11 +16,16 @@ from app.schemas.recommendation import (
     DebateEntry,
 )
 from app.services.elf_service import ELF_TYPES
-from app.services.groq_service import GroqService, groq_service
+from app.services.groq_service import (
+    GroqRequestError,
+    GroqService,
+    GroqTimeoutError,
+    groq_service,
+)
 from app.services.prompt_templates import SANTA_SYSTEM_PROMPT, SANTA_TEMPERATURE
 
 logger = logging.getLogger(__name__)
-MAX_VALIDATION_ATTEMPTS = 2
+MAX_VERDICT_ATTEMPTS = 3
 
 
 class SantaVerdictError(Exception):
@@ -83,12 +88,22 @@ class SantaService:
         user_prompt = json.dumps(payload, ensure_ascii=False)
         validation_feedback = "The response did not pass validation."
 
-        for attempt in range(MAX_VALIDATION_ATTEMPTS):
-            raw_response = await self.groq.complete_chat(
-                system_prompt=SANTA_SYSTEM_PROMPT,
-                user_prompt=user_prompt,
-                temperature=SANTA_TEMPERATURE,
-            )
+        for attempt in range(MAX_VERDICT_ATTEMPTS):
+            try:
+                raw_response = await self.groq.complete_chat(
+                    system_prompt=SANTA_SYSTEM_PROMPT,
+                    user_prompt=user_prompt,
+                    temperature=SANTA_TEMPERATURE,
+                )
+            except (GroqRequestError, GroqTimeoutError) as error:
+                if attempt + 1 == MAX_VERDICT_ATTEMPTS:
+                    raise
+                logger.warning(
+                    "Santa verdict request failed; retrying (%s)",
+                    type(error).__name__,
+                )
+                continue
+
             try:
                 content = SantaVerdictContent.model_validate_json(raw_response)
                 self._validate_verdict(content, recommendations_by_elf)
@@ -104,7 +119,7 @@ class SantaService:
             except ValueError as error:
                 validation_feedback = str(error)
 
-            if attempt + 1 < MAX_VALIDATION_ATTEMPTS:
+            if attempt + 1 < MAX_VERDICT_ATTEMPTS:
                 user_prompt += (
                     "\nCorrect the verdict. "
                     f"{validation_feedback} Select one exact supplied gift and "
