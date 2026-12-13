@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Local configuration and database
+.env
+*.db
+*.sqlite
+*.sqlite3
+
+# Test and editor output
+.pytest_cache/
+.coverage
+.vscode/
