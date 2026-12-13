@@ -1,11 +1,16 @@
 """Gift giver input saved for one browser session."""
 
 from datetime import datetime
+from typing import TYPE_CHECKING
 
 from sqlalchemy import CheckConstraint, DateTime, Float, String, Text, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship as orm_relationship
 
 from app.database.connection import Base
+
+if TYPE_CHECKING:
+    from app.models.gift_selection import GiftSelection
+    from app.models.gift_suggestion import GiftSuggestion
 
 
 class GiftSession(Base):

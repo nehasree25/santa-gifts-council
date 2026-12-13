@@ -2,7 +2,7 @@
 
 import logging
 from contextlib import asynccontextmanager
-from typing import AsyncIterator
+from typing import AsyncGenerator
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -12,16 +12,25 @@ from sqlalchemy.exc import SQLAlchemyError
 import app.models  # Importing the models registers their tables with Base.metadata.
 from app.core.config import settings
 from app.database.connection import Base, engine
+from app.database.migrations import add_gift_suggestion_image_url
+from app.database.migrations import add_gift_suggestion_image_url
+from app.routers.recommendation import router as recommendation_router
+from app.services.groq_service import groq_service
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
-async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
     """Create missing database tables before serving requests."""
     Base.metadata.create_all(bind=engine)
-    yield
+    add_gift_suggestion_image_url(engine)
+    add_gift_suggestion_image_url(engine)
+    try:
+        yield
+    finally:
+        await groq_service.close()
 
 
 app = FastAPI(
@@ -37,6 +46,8 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+app.include_router(recommendation_router)
 
 
 @app.exception_handler(SQLAlchemyError)

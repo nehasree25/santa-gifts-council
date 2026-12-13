@@ -1,1 +1,1 @@
-"""Business logic will be added here as backend features are implemented."""
+"""Business logic and external-service integrations."""
