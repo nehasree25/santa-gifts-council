@@ -9,8 +9,10 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship as orm_relationsh
 from app.database.connection import Base
 
 if TYPE_CHECKING:
+    from app.models.gift_debate_entry import GiftDebateEntry
     from app.models.gift_selection import GiftSelection
     from app.models.gift_suggestion import GiftSuggestion
+    from app.models.santa_verdict import SantaVerdict
 
 
 class GiftSession(Base):
@@ -42,4 +44,12 @@ class GiftSession(Base):
         back_populates="session",
         cascade="all, delete-orphan",
         foreign_keys="GiftSelection.session_id",
+    )
+    debate_entries: Mapped[list["GiftDebateEntry"]] = orm_relationship(
+        back_populates="session",
+        cascade="all, delete-orphan",
+    )
+    santa_verdict: Mapped["SantaVerdict | None"] = orm_relationship(
+        back_populates="session",
+        cascade="all, delete-orphan",
     )

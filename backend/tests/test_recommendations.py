@@ -22,18 +22,30 @@ from sqlalchemy.pool import StaticPool
 from app.database.connection import Base, get_db
 from app.database.migrations import add_gift_suggestion_image_url
 from app.main import app
+from app.models.gift_debate_entry import GiftDebateEntry
+from app.models.gift_selection import GiftSelection
 from app.models.gift_session import GiftSession
 from app.models.gift_suggestion import GiftSuggestion
-from app.routers.recommendation import get_elf_service, get_gift_image_service
+from app.models.santa_verdict import SantaVerdict as SantaVerdictRecord
+from app.routers.recommendation import (
+    get_debate_service,
+    get_elf_service,
+    get_gift_image_service,
+    get_santa_service,
+)
 from app.schemas.recommendation import (
+    DebateEntry,
     GiftRecommendation,
     RecommendationRequest,
+    SantaVerdict,
 )
+from app.services.debate_service import DebateGenerationError, DebateService
 from app.services.elf_service import (
     ELF_TYPES,
     ElfService,
     RecommendationGenerationError,
 )
+from app.services.santa_service import SantaService, SantaVerdictError
 from app.services.gift_image_service import (
     GiftImageService,
     _parse_retry_after,
@@ -99,6 +111,25 @@ class FakeGroq:
         return json.dumps(model_fields)
 
 
+class QueuedCompletionGroq:
+    """Return queued JSON bodies for debate and Santa service tests."""
+
+    def __init__(self, outputs: list[str | dict[str, Any]]) -> None:
+        self.outputs = deque(outputs)
+        self.calls: list[tuple[str, str, float]] = []
+
+    async def complete_chat(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float,
+    ) -> str:
+        self.calls.append((system_prompt, user_prompt, temperature))
+        value = self.outputs.popleft()
+        return value if isinstance(value, str) else json.dumps(value)
+
+
 def make_request() -> RecommendationRequest:
     return RecommendationRequest(
         recipient_name="Father",
@@ -139,6 +170,52 @@ def make_fake_image_client(side_effect: Any) -> AsyncMock:
         fake_client.get.return_value = side_effect
     fake_client.__aenter__.return_value = fake_client
     return fake_client
+
+
+def make_debate_entries(
+    recommendations: list[GiftRecommendation],
+) -> list[DebateEntry]:
+    challenged_elf = {
+        "practical": "chaotic",
+        "sentimental": "practical",
+        "chaotic": "sentimental",
+    }
+    by_elf = {recommendation.elf_type: recommendation for recommendation in recommendations}
+    return [
+        DebateEntry(
+            elf_type=elf_type,
+            statement=f"{elf_type.title()} Elf defends the gift using recipient context.",
+            defending_gift=by_elf[elf_type].gift_name,
+            challenged_elf=challenged_elf[elf_type],
+            challenge_reason=f"{challenged_elf[elf_type].title()} Elf's gift has a tradeoff.",
+        )
+        for elf_type in ELF_TYPES
+    ]
+
+
+def make_santa_verdict_content(
+    recommendations: list[GiftRecommendation],
+    winning_elf: str = "sentimental",
+) -> dict[str, Any]:
+    by_elf = {recommendation.elf_type: recommendation for recommendation in recommendations}
+    winner = by_elf[winning_elf]
+    return {
+        "winning_elf": winning_elf,
+        "winning_gift_name": winner.gift_name,
+        "verdict_title": "The Heartfelt Holiday Choice",
+        "verdict_reasoning": "It balances the recipient's interests and relationship.",
+        "why_this_gift_won": "It is personal and within the stated budget.",
+        "why_other_gifts_were_not_selected": [
+            {
+                "elf_type": recommendation.elf_type,
+                "gift_name": recommendation.gift_name,
+                "reason": "Another option fit the recipient more completely.",
+            }
+            for recommendation in recommendations
+            if recommendation.elf_type != winning_elf
+        ],
+        "santa_message": "Ho ho ho! This thoughtful choice brings the right magic.",
+    }
 
 
 class ElfServiceTests(unittest.IsolatedAsyncioTestCase):
@@ -1016,6 +1093,131 @@ class GiftImageServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(practical, chaotic)
 
 
+class DebateServiceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_each_elf_defends_a_gift_and_challenges_another(self) -> None:
+        recommendations = [
+            GiftRecommendation.model_validate(
+                make_recommendation(elf_type, f"{elf_type.title()} Gift")
+            )
+            for elf_type in ELF_TYPES
+        ]
+        groq = QueuedCompletionGroq(
+            [
+                {
+                    "statement": f"{elf_type.title()} Elf's defense fits the recipient.",
+                    "challenge_reason": "The competing gift has a tradeoff.",
+                }
+                for elf_type in ELF_TYPES
+            ]
+        )
+
+        entries = await DebateService(groq).generate_debate(
+            make_request(),
+            recommendations,
+        )
+
+        self.assertEqual(len(entries), 3)
+        self.assertEqual([entry.elf_type for entry in entries], list(ELF_TYPES))
+        self.assertEqual(
+            [entry.challenged_elf for entry in entries],
+            ["chaotic", "practical", "sentimental"],
+        )
+        self.assertEqual(
+            [entry.defending_gift for entry in entries],
+            [recommendation.gift_name for recommendation in recommendations],
+        )
+        self.assertTrue(all(entry.statement and entry.challenge_reason for entry in entries))
+        first_payload = json.loads(groq.calls[0][1])
+        self.assertEqual(first_payload["recipient"]["budget"], make_request().budget)
+        self.assertEqual(first_payload["gift_to_challenge"]["elf_type"], "chaotic")
+
+    async def test_malformed_debate_json_gets_one_correction_attempt(self) -> None:
+        recommendations = [
+            GiftRecommendation.model_validate(
+                make_recommendation(elf_type, f"{elf_type.title()} Gift")
+            )
+            for elf_type in ELF_TYPES
+        ]
+        groq = QueuedCompletionGroq(
+            [
+                "{invalid",
+                {
+                    "statement": "A concise defense.",
+                    "challenge_reason": "A respectful challenge.",
+                },
+                *[
+                    {
+                        "statement": "Another concise defense.",
+                        "challenge_reason": "Another respectful challenge.",
+                    }
+                    for _ in ELF_TYPES[1:]
+                ],
+            ]
+        )
+
+        entries = await DebateService(groq).generate_debate(
+            make_request(),
+            recommendations,
+        )
+
+        self.assertEqual(len(entries), 3)
+        self.assertEqual(len(groq.calls), 4)
+
+
+class SantaServiceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_santa_selects_an_existing_gift_after_reading_all_arguments(self) -> None:
+        recommendations = [
+            GiftRecommendation.model_validate(
+                make_recommendation(elf_type, f"{elf_type.title()} Gift")
+            )
+            for elf_type in ELF_TYPES
+        ]
+        debate = make_debate_entries(recommendations)
+        groq = QueuedCompletionGroq(
+            [make_santa_verdict_content(recommendations)]
+        )
+
+        verdict = await SantaService(groq).select_winner(
+            make_request(),
+            recommendations,
+            debate,
+            {"practical": 11, "sentimental": 12, "chaotic": 13},
+        )
+
+        self.assertEqual(verdict.winning_elf, "sentimental")
+        self.assertEqual(verdict.winning_gift_name, "Sentimental Gift")
+        self.assertEqual(verdict.winning_gift_id, 12)
+        self.assertEqual(len(verdict.why_other_gifts_were_not_selected), 2)
+        prompt_data = json.loads(groq.calls[0][1])
+        self.assertEqual(len(prompt_data["recommendations"]), 3)
+        self.assertEqual(len(prompt_data["elf_arguments"]), 3)
+        self.assertEqual(
+            {reason.elf_type for reason in verdict.why_other_gifts_were_not_selected},
+            {"practical", "chaotic"},
+        )
+
+    async def test_santa_cannot_return_a_gift_that_was_not_recommended(self) -> None:
+        recommendations = [
+            GiftRecommendation.model_validate(
+                make_recommendation(elf_type, f"{elf_type.title()} Gift")
+            )
+            for elf_type in ELF_TYPES
+        ]
+        invalid_verdict = make_santa_verdict_content(recommendations)
+        invalid_verdict["winning_gift_name"] = "Invented Fourth Gift"
+        groq = QueuedCompletionGroq([invalid_verdict, invalid_verdict])
+
+        with self.assertRaises(SantaVerdictError):
+            await SantaService(groq).select_winner(
+                make_request(),
+                recommendations,
+                make_debate_entries(recommendations),
+                {"practical": 11, "sentimental": 12, "chaotic": 13},
+            )
+
+        self.assertEqual(len(groq.calls), 2)
+
+
 class GiftSuggestionMigrationTests(unittest.TestCase):
     def test_adds_image_url_without_losing_existing_rows(self) -> None:
         engine = create_engine("sqlite://")
@@ -1095,9 +1297,33 @@ class RecommendationEndpointTests(unittest.TestCase):
                     for recommendation in recommendations
                 ]
 
+        class StubDebateService:
+            async def generate_debate(
+                self,
+                recipient: RecommendationRequest,
+                recommendations: list[GiftRecommendation],
+            ) -> list[DebateEntry]:
+                return make_debate_entries(recommendations)
+
+        class StubSantaService:
+            async def select_winner(
+                self,
+                recipient: RecommendationRequest,
+                recommendations: list[GiftRecommendation],
+                debate: list[DebateEntry],
+                gift_ids_by_elf: dict[str, int],
+            ) -> SantaVerdict:
+                content = make_santa_verdict_content(recommendations)
+                return SantaVerdict(
+                    **content,
+                    winning_gift_id=gift_ids_by_elf["sentimental"],
+                )
+
         app.dependency_overrides[get_db] = override_get_db
         app.dependency_overrides[get_elf_service] = StubElfService
         app.dependency_overrides[get_gift_image_service] = StubGiftImageService
+        app.dependency_overrides[get_debate_service] = StubDebateService
+        app.dependency_overrides[get_santa_service] = StubSantaService
         self.client = TestClient(app)
 
     def tearDown(self) -> None:
@@ -1120,6 +1346,11 @@ class RecommendationEndpointTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 201)
         self.assertEqual(len(response.json()["recommendations"]), 3)
+        self.assertEqual(response.json()["recipient"]["recipient_name"], "Father")
+        self.assertEqual(response.json()["debate_status"], "available")
+        self.assertEqual(len(response.json()["debate"]), 3)
+        self.assertEqual(response.json()["santa_verdict_status"], "available")
+        self.assertEqual(response.json()["santa_verdict"]["winning_elf"], "sentimental")
         self.assertEqual(
             response.json()["recommendations"][0]["image_url"],
             "https://image.pollinations.ai/prompt/practical",
@@ -1133,6 +1364,16 @@ class RecommendationEndpointTests(unittest.TestCase):
                 database.scalar(select(func.count()).select_from(GiftSuggestion)),
                 3,
             )
+            self.assertEqual(
+                database.scalar(select(func.count()).select_from(GiftDebateEntry)),
+                3,
+            )
+            self.assertEqual(
+                database.scalar(select(func.count()).select_from(SantaVerdictRecord)),
+                1,
+            )
+            saved_verdict = database.scalar(select(SantaVerdictRecord))
+            self.assertEqual(saved_verdict.winning_gift_id, 2)
             saved_suggestions = database.scalars(
                 select(GiftSuggestion).order_by(GiftSuggestion.id)
             ).all()
@@ -1144,6 +1385,16 @@ class RecommendationEndpointTests(unittest.TestCase):
                     "https://image.pollinations.ai/prompt/chaotic",
                 ],
             )
+            selected_suggestion = saved_suggestions[1]
+            database.add(
+                GiftSelection(
+                    session_id=selected_suggestion.session_id,
+                    selected_gift_id=selected_suggestion.id,
+                )
+            )
+            database.commit()
+            saved_selection = database.scalar(select(GiftSelection))
+            self.assertEqual(saved_selection.suggestion.gift_name, "Sentimental Gift")
 
     def test_invalid_budget_is_rejected_before_service_call(self) -> None:
         response = self.client.post(
@@ -1254,6 +1505,82 @@ class RecommendationEndpointTests(unittest.TestCase):
             [item["image_url"] for item in response.json()["recommendations"]],
             [None, None, None],
         )
+
+    def test_debate_failure_preserves_recommendations_without_inventing_winner(
+        self,
+    ) -> None:
+        class FailingDebateService:
+            async def generate_debate(
+                self,
+                recipient: RecommendationRequest,
+                recommendations: list[GiftRecommendation],
+            ) -> list[DebateEntry]:
+                raise DebateGenerationError
+
+        app.dependency_overrides[get_debate_service] = FailingDebateService
+        response = self.client.post(
+            "/api/gifts/recommend/",
+            json={
+                "recipient_name": "Father",
+                "relationship": "Father",
+                "recipient_interests": ["Gardening"],
+                "budget": 2000,
+                "currency": "INR",
+                "occasion": "Christmas",
+            },
+        )
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(len(response.json()["recommendations"]), 3)
+        self.assertEqual(response.json()["debate"], [])
+        self.assertEqual(response.json()["debate_status"], "unavailable")
+        self.assertIsNone(response.json()["santa_verdict"])
+        self.assertEqual(response.json()["santa_verdict_status"], "unavailable")
+        with self.session_factory() as database:
+            self.assertEqual(
+                database.scalar(select(func.count()).select_from(GiftSuggestion)),
+                3,
+            )
+
+    def test_santa_failure_keeps_recommendations_and_debate(self) -> None:
+        class FailingSantaService:
+            async def select_winner(
+                self,
+                recipient: RecommendationRequest,
+                recommendations: list[GiftRecommendation],
+                debate: list[DebateEntry],
+                gift_ids_by_elf: dict[str, int],
+            ) -> SantaVerdict:
+                raise SantaVerdictError
+
+        app.dependency_overrides[get_santa_service] = FailingSantaService
+        response = self.client.post(
+            "/api/gifts/recommend/",
+            json={
+                "recipient_name": "Father",
+                "relationship": "Father",
+                "recipient_interests": ["Gardening"],
+                "budget": 2000,
+                "currency": "INR",
+                "occasion": "Christmas",
+            },
+        )
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(len(response.json()["recommendations"]), 3)
+        self.assertEqual(len(response.json()["debate"]), 3)
+        self.assertEqual(response.json()["debate_status"], "available")
+        self.assertIsNone(response.json()["santa_verdict"])
+        self.assertEqual(response.json()["santa_verdict_status"], "unavailable")
+        with self.session_factory() as database:
+            self.assertEqual(
+                database.scalar(select(func.count()).select_from(GiftDebateEntry)),
+                3,
+            )
+            self.assertEqual(
+                database.scalar(select(func.count()).select_from(SantaVerdictRecord)),
+                0,
+            )
 
 
 if __name__ == "__main__":

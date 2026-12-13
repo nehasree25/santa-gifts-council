@@ -53,9 +53,78 @@ class GiftRecommendation(ElfRecommendationContent):
     image_url: str | None = None
 
 
+class RecipientSummary(BaseModel):
+    """Recipient context returned with the debate and verdict."""
+
+    recipient_name: NonEmptyString
+    relationship: NonEmptyString
+    recipient_interests: list[NonEmptyString]
+    budget: float = Field(gt=0, allow_inf_nan=False)
+    currency: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=10)
+    ]
+    occasion: NonEmptyString
+    additional_preferences: str | None = None
+
+
+class ElfDebateContent(BaseModel):
+    """The model-written portions of one elf's debate contribution."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    statement: NonEmptyString
+    challenge_reason: NonEmptyString
+
+
+class DebateEntry(ElfDebateContent):
+    """A complete, backend-attributed elf argument."""
+
+    elf_type: ElfType
+    defending_gift: NonEmptyString
+    challenged_elf: ElfType
+
+
+class AlternativeGiftReason(BaseModel):
+    """Why one of Santa's two non-winning recommendations was not selected."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    elf_type: ElfType
+    gift_name: NonEmptyString
+    reason: NonEmptyString
+
+
+class SantaVerdictContent(BaseModel):
+    """Santa's structured evaluation before the backend assigns the gift ID."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    winning_elf: ElfType
+    winning_gift_name: NonEmptyString
+    verdict_title: NonEmptyString
+    verdict_reasoning: NonEmptyString
+    why_this_gift_won: NonEmptyString
+    why_other_gifts_were_not_selected: list[AlternativeGiftReason] = Field(
+        min_length=2,
+        max_length=2,
+    )
+    santa_message: NonEmptyString
+
+
+class SantaVerdict(SantaVerdictContent):
+    """A validated verdict tied to the persisted winning recommendation."""
+
+    winning_gift_id: int = Field(gt=0)
+
+
 class RecommendationResponse(BaseModel):
-    """The saved session ID and its three elf recommendations."""
+    """Saved recommendations, one-round debate, and Santa's optional verdict."""
 
     session_id: int
     recipient_name: str
+    recipient: RecipientSummary
     recommendations: list[GiftRecommendation] = Field(min_length=3, max_length=3)
+    debate: list[DebateEntry] = Field(default_factory=list)
+    debate_status: Literal["available", "unavailable"]
+    santa_verdict: SantaVerdict | None = None
+    santa_verdict_status: Literal["available", "unavailable"]
