@@ -130,7 +130,7 @@ async def recommend_gifts(
             detail="Gift recommendations could not be generated. Please try again.",
         ) from None
 
-    image_urls = await images.generate_images(recommendations)
+    image_urls = await images.generate_images(recommendations, database)
     recommendations = [
         recommendation.model_copy(update={"image_url": image_url})
         for recommendation, image_url in zip(recommendations, image_urls, strict=True)
