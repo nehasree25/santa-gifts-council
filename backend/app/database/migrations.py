@@ -19,3 +19,30 @@ def add_gift_suggestion_image_url(engine: Engine) -> None:
         connection.execute(
             text("ALTER TABLE gift_suggestions ADD COLUMN image_url TEXT NULL")
         )
+
+
+def add_gift_suggestion_history_fields(engine: Engine) -> None:
+    """Add optional recommendation fields required by history without losing rows."""
+    if engine.dialect.name != "sqlite":
+        raise RuntimeError(
+            "The gift suggestion history migration currently supports SQLite only."
+        )
+
+    inspector = inspect(engine)
+    if "gift_suggestions" not in inspector.get_table_names():
+        return
+    columns = {column["name"] for column in inspector.get_columns("gift_suggestions")}
+    missing_columns = {
+        "matched_interests": "TEXT NULL",
+        "why_it_is_special": "TEXT NULL",
+    }
+
+    with engine.begin() as connection:
+        for column_name, column_definition in missing_columns.items():
+            if column_name not in columns:
+                connection.execute(
+                    text(
+                        "ALTER TABLE gift_suggestions "
+                        f"ADD COLUMN {column_name} {column_definition}"
+                    )
+                )

@@ -52,6 +52,8 @@ class GiftSuggestion(Base):
     estimated_price: Mapped[float] = mapped_column(Float, nullable=False)
     reasoning: Mapped[str] = mapped_column(Text, nullable=False)
     image_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    matched_interests: Mapped[str | None] = mapped_column(Text, nullable=True)
+    why_it_is_special: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

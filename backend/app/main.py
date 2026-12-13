@@ -12,8 +12,11 @@ from sqlalchemy.exc import SQLAlchemyError
 import app.models  # Importing the models registers their tables with Base.metadata.
 from app.core.config import settings
 from app.database.connection import Base, engine
-from app.database.migrations import add_gift_suggestion_image_url
-from app.database.migrations import add_gift_suggestion_image_url
+from app.database.migrations import (
+    add_gift_suggestion_history_fields,
+    add_gift_suggestion_image_url,
+)
+from app.routers.history import router as history_router
 from app.routers.recommendation import router as recommendation_router
 from app.services.groq_service import groq_service
 
@@ -27,6 +30,7 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
     Base.metadata.create_all(bind=engine)
     add_gift_suggestion_image_url(engine)
     add_gift_suggestion_image_url(engine)
+    add_gift_suggestion_history_fields(engine)
     try:
         yield
     finally:
@@ -48,6 +52,7 @@ app.add_middleware(
 )
 
 app.include_router(recommendation_router)
+app.include_router(history_router)
 
 
 @app.exception_handler(SQLAlchemyError)

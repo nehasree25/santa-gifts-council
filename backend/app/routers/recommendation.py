@@ -3,7 +3,6 @@
 import json
 import logging
 from typing import Literal
-from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.exc import SQLAlchemyError
@@ -138,7 +137,7 @@ async def recommend_gifts(
     ]
 
     session = GiftSession(
-        browser_session_id=request.browser_session_id or str(uuid4()),
+        browser_session_id=str(request.browser_session_id),
         recipient_name=request.recipient_name,
         relationship=request.relationship,
         recipient_interests=json.dumps(
@@ -163,6 +162,11 @@ async def recommend_gifts(
                 estimated_price=recommendation.estimated_price,
                 reasoning=recommendation.reasoning,
                 image_url=recommendation.image_url,
+                matched_interests=json.dumps(
+                    recommendation.matched_interests,
+                    ensure_ascii=False,
+                ),
+                why_it_is_special=recommendation.why_it_is_special,
             )
             for recommendation in recommendations
         ]

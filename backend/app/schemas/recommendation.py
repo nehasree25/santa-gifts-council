@@ -1,6 +1,7 @@
 """Validated API input and output models for gift recommendations."""
 
 from typing import Annotated, Literal
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
@@ -23,14 +24,7 @@ class RecommendationRequest(BaseModel):
     ]
     occasion: NonEmptyString
     additional_preferences: str | None = None
-    browser_session_id: Annotated[
-        str | None,
-        StringConstraints(
-            strip_whitespace=True,
-            min_length=1,
-            max_length=255,
-        ),
-    ] = None
+    browser_session_id: UUID
 
 
 class ElfRecommendationContent(BaseModel):

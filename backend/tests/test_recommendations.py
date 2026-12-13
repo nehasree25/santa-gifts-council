@@ -3,6 +3,8 @@
 import json
 import unittest
 from collections import deque
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 from urllib.parse import unquote
 from unittest.mock import AsyncMock, Mock, patch
@@ -16,11 +18,15 @@ from groq import (
 )
 from httpx import ConnectError, Request, Response, TimeoutException
 from sqlalchemy import create_engine, func, inspect, select, text
+from sqlalchemy.engine import URL
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.database.connection import Base, get_db
-from app.database.migrations import add_gift_suggestion_image_url
+from app.database.migrations import (
+    add_gift_suggestion_history_fields,
+    add_gift_suggestion_image_url,
+)
 from app.main import app
 from app.models.gift_debate_entry import GiftDebateEntry
 from app.models.gift_selection import GiftSelection
@@ -62,6 +68,9 @@ from app.services.groq_service import (
     GroqTokenLimitError,
 )
 from app.services.prompt_templates import ELF_SYSTEM_PROMPTS
+
+BROWSER_SESSION_A = "11111111-1111-4111-8111-111111111111"
+BROWSER_SESSION_B = "22222222-2222-4222-8222-222222222222"
 
 
 def make_recommendation(elf_type: str, gift_name: str) -> dict[str, Any]:
@@ -139,7 +148,24 @@ def make_request() -> RecommendationRequest:
         currency="INR",
         occasion="Christmas",
         additional_preferences="Useful and personalized gifts.",
+        browser_session_id=BROWSER_SESSION_A,
     )
+
+
+def make_api_recommendation_payload(
+    browser_session_id: str = BROWSER_SESSION_A,
+    recipient_name: str = "Father",
+) -> dict[str, Any]:
+    return {
+        "browser_session_id": browser_session_id,
+        "recipient_name": recipient_name,
+        "relationship": "Father",
+        "recipient_interests": ["Gardening"],
+        "budget": 2000,
+        "currency": "INR",
+        "occasion": "Christmas",
+        "additional_preferences": "Useful and personalized gifts.",
+    }
 
 
 def make_image_response(
@@ -1254,6 +1280,45 @@ class GiftSuggestionMigrationTests(unittest.TestCase):
         finally:
             engine.dispose()
 
+    def test_adds_history_fields_without_losing_existing_rows(self) -> None:
+        engine = create_engine("sqlite://")
+        try:
+            with engine.begin() as connection:
+                connection.execute(
+                    text(
+                        "CREATE TABLE gift_suggestions "
+                        "(id INTEGER PRIMARY KEY, gift_name TEXT NOT NULL)"
+                    )
+                )
+                connection.execute(
+                    text(
+                        "INSERT INTO gift_suggestions (id, gift_name) "
+                        "VALUES (1, 'Existing gift')"
+                    )
+                )
+
+            add_gift_suggestion_history_fields(engine)
+            add_gift_suggestion_history_fields(engine)
+
+            with engine.connect() as connection:
+                existing_gift = connection.execute(
+                    text(
+                        "SELECT id, gift_name, matched_interests, why_it_is_special "
+                        "FROM gift_suggestions WHERE id = 1"
+                    )
+                ).one()
+            self.assertEqual(existing_gift, (1, "Existing gift", None, None))
+            self.assertTrue(
+                {"matched_interests", "why_it_is_special"}.issubset(
+                    {
+                        column["name"]
+                        for column in inspect(engine).get_columns("gift_suggestions")
+                    }
+                )
+            )
+        finally:
+            engine.dispose()
+
 
 class RecommendationEndpointTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -1331,10 +1396,24 @@ class RecommendationEndpointTests(unittest.TestCase):
         app.dependency_overrides.clear()
         self.engine.dispose()
 
+    def create_recommendation(
+        self,
+        browser_session_id: str = BROWSER_SESSION_A,
+        recipient_name: str = "Father",
+    ):
+        return self.client.post(
+            "/api/gifts/recommend/",
+            json=make_api_recommendation_payload(
+                browser_session_id,
+                recipient_name,
+            ),
+        )
+
     def test_saves_one_session_and_all_three_recommendations(self) -> None:
         response = self.client.post(
             "/api/gifts/recommend/",
             json={
+                "browser_session_id": BROWSER_SESSION_A,
                 "recipient_name": "Father",
                 "relationship": "Father",
                 "recipient_interests": ["Gardening"],
@@ -1400,6 +1479,7 @@ class RecommendationEndpointTests(unittest.TestCase):
         response = self.client.post(
             "/api/gifts/recommend/",
             json={
+                "browser_session_id": BROWSER_SESSION_A,
                 "recipient_name": "Father",
                 "relationship": "Father",
                 "recipient_interests": ["Gardening"],
@@ -1437,6 +1517,7 @@ class RecommendationEndpointTests(unittest.TestCase):
         response = self.client.post(
             "/api/gifts/recommend/",
             json={
+                "browser_session_id": BROWSER_SESSION_A,
                 "recipient_name": "Father",
                 "relationship": "Father",
                 "recipient_interests": ["Gardening"],
@@ -1468,6 +1549,7 @@ class RecommendationEndpointTests(unittest.TestCase):
         response = self.client.post(
             "/api/gifts/recommend/",
             json={
+                "browser_session_id": BROWSER_SESSION_A,
                 "recipient_name": "Father",
                 "relationship": "Father",
                 "recipient_interests": ["Gardening"],
@@ -1491,6 +1573,7 @@ class RecommendationEndpointTests(unittest.TestCase):
         response = self.client.post(
             "/api/gifts/recommend/",
             json={
+                "browser_session_id": BROWSER_SESSION_A,
                 "recipient_name": "Father",
                 "relationship": "Father",
                 "recipient_interests": ["Gardening"],
@@ -1521,6 +1604,7 @@ class RecommendationEndpointTests(unittest.TestCase):
         response = self.client.post(
             "/api/gifts/recommend/",
             json={
+                "browser_session_id": BROWSER_SESSION_A,
                 "recipient_name": "Father",
                 "relationship": "Father",
                 "recipient_interests": ["Gardening"],
@@ -1557,6 +1641,7 @@ class RecommendationEndpointTests(unittest.TestCase):
         response = self.client.post(
             "/api/gifts/recommend/",
             json={
+                "browser_session_id": BROWSER_SESSION_A,
                 "recipient_name": "Father",
                 "relationship": "Father",
                 "recipient_interests": ["Gardening"],
@@ -1581,6 +1666,284 @@ class RecommendationEndpointTests(unittest.TestCase):
                 database.scalar(select(func.count()).select_from(SantaVerdictRecord)),
                 0,
             )
+
+    def test_history_is_paginated_and_isolated_by_browser_session(self) -> None:
+        first_a = self.create_recommendation(BROWSER_SESSION_A, "Father")
+        second_a = self.create_recommendation(BROWSER_SESSION_A, "Mother")
+        only_b = self.create_recommendation(BROWSER_SESSION_B, "Brother")
+        self.assertEqual(
+            [first_a.status_code, second_a.status_code, only_b.status_code],
+            [201, 201, 201],
+        )
+
+        page_one = self.client.get(
+            f"/api/gifts/history/{BROWSER_SESSION_A}",
+            params={"limit": 1, "offset": 0},
+        )
+        page_two = self.client.get(
+            f"/api/gifts/history/{BROWSER_SESSION_A}",
+            params={"limit": 1, "offset": 1},
+        )
+        history_b = self.client.get(f"/api/gifts/history/{BROWSER_SESSION_B}")
+
+        self.assertEqual(page_one.status_code, 200)
+        self.assertEqual(page_one.json()["browser_session_id"], BROWSER_SESSION_A)
+        self.assertEqual(page_one.json()["total"], 2)
+        self.assertEqual(len(page_one.json()["items"]), 1)
+        self.assertEqual(
+            page_one.json()["items"][0]["session_id"],
+            second_a.json()["session_id"],
+        )
+        self.assertEqual(
+            page_two.json()["items"][0]["session_id"],
+            first_a.json()["session_id"],
+        )
+        self.assertEqual(history_b.json()["total"], 1)
+        self.assertEqual(
+            history_b.json()["items"][0]["session_id"],
+            only_b.json()["session_id"],
+        )
+        self.assertEqual(
+            page_one.json()["items"][0]["number_of_recommendations"],
+            3,
+        )
+
+    def test_history_detail_returns_saved_ai_data_and_selection(self) -> None:
+        created = self.create_recommendation()
+        session_id = created.json()["session_id"]
+        detail_url = f"/api/gifts/history/{BROWSER_SESSION_A}/{session_id}"
+
+        detail = self.client.get(detail_url)
+
+        self.assertEqual(detail.status_code, 200)
+        detail_data = detail.json()
+        self.assertEqual(detail_data["recipient_name"], "Father")
+        self.assertEqual(detail_data["recipient_interests"], ["Gardening"])
+        self.assertEqual(len(detail_data["recommendations"]), 3)
+        self.assertEqual(
+            detail_data["recommendations"][0]["image_url"],
+            "https://image.pollinations.ai/prompt/practical",
+        )
+        self.assertEqual(
+            detail_data["recommendations"][0]["matched_interests"],
+            ["Gardening"],
+        )
+        self.assertEqual(
+            detail_data["recommendations"][0]["why_it_is_special"],
+            "It is tailored to the recipient.",
+        )
+        self.assertEqual(len(detail_data["debate"]), 3)
+        self.assertEqual(
+            detail_data["debate"][0]["defending_gift"],
+            "Practical Gift",
+        )
+        self.assertEqual(
+            detail_data["santa_verdict"]["winning_elf"],
+            "sentimental",
+        )
+        self.assertIsNone(detail_data["selection"])
+
+        with self.session_factory() as database:
+            saved_suggestions = database.scalars(
+                select(GiftSuggestion)
+                .where(GiftSuggestion.session_id == session_id)
+                .order_by(GiftSuggestion.id)
+            ).all()
+            selected_gift_id = saved_suggestions[1].id
+        selection_request = {
+            "browser_session_id": BROWSER_SESSION_A,
+            "selected_gift_id": selected_gift_id,
+        }
+        first_selection = self.client.post(
+            f"/api/gifts/{session_id}/select",
+            json=selection_request,
+        )
+        repeated_selection = self.client.post(
+            f"/api/gifts/{session_id}/select",
+            json=selection_request,
+        )
+        self.assertEqual(first_selection.status_code, 200)
+        self.assertEqual(
+            first_selection.json()["selected_gift_name"],
+            "Sentimental Gift",
+        )
+        self.assertEqual(
+            repeated_selection.json()["id"],
+            first_selection.json()["id"],
+        )
+        self.assertEqual(
+            repeated_selection.json()["selected_at"],
+            first_selection.json()["selected_at"],
+        )
+        with self.session_factory() as database:
+            self.assertEqual(
+                database.scalar(select(func.count()).select_from(GiftSelection)),
+                1,
+            )
+
+        selected_detail = self.client.get(detail_url)
+        self.assertEqual(
+            selected_detail.json()["selection"]["selected_gift_id"],
+            selected_gift_id,
+        )
+        self.assertEqual(
+            selected_detail.json()["selection"]["selected_gift_name"],
+            "Sentimental Gift",
+        )
+        history = self.client.get(f"/api/gifts/history/{BROWSER_SESSION_A}")
+        self.assertEqual(
+            history.json()["items"][0]["selected_gift_id"],
+            selected_gift_id,
+        )
+
+    def test_history_and_selection_enforce_browser_and_gift_ownership(self) -> None:
+        session_a = self.create_recommendation(BROWSER_SESSION_A)
+        session_b = self.create_recommendation(BROWSER_SESSION_B)
+        session_a_id = session_a.json()["session_id"]
+        with self.session_factory() as database:
+            session_a_gift_id = database.scalar(
+                select(GiftSuggestion.id)
+                .where(GiftSuggestion.session_id == session_a_id)
+                .order_by(GiftSuggestion.id)
+                .limit(1)
+            )
+            session_b_gift_id = database.scalar(
+                select(GiftSuggestion.id)
+                .where(GiftSuggestion.session_id == session_b.json()["session_id"])
+                .order_by(GiftSuggestion.id)
+                .limit(1)
+            )
+        private_detail = self.client.get(
+            f"/api/gifts/history/{BROWSER_SESSION_B}/{session_a_id}"
+        )
+        foreign_selection = self.client.post(
+            f"/api/gifts/{session_a_id}/select",
+            json={
+                "browser_session_id": BROWSER_SESSION_B,
+                "selected_gift_id": session_a_gift_id,
+            },
+        )
+        unrelated_gift_selection = self.client.post(
+            f"/api/gifts/{session_a_id}/select",
+            json={
+                "browser_session_id": BROWSER_SESSION_A,
+                "selected_gift_id": session_b_gift_id,
+            },
+        )
+
+        self.assertEqual(private_detail.status_code, 404)
+        self.assertEqual(foreign_selection.status_code, 404)
+        self.assertEqual(unrelated_gift_selection.status_code, 404)
+
+    def test_history_handles_empty_and_invalid_identifiers(self) -> None:
+        empty_history = self.client.get(
+            "/api/gifts/history/33333333-3333-4333-8333-333333333333"
+        )
+        invalid_browser_id = self.client.get("/api/gifts/history/not-a-uuid")
+        missing_session = self.client.get(
+            f"/api/gifts/history/{BROWSER_SESSION_A}/999"
+        )
+        invalid_session_id = self.client.get(
+            f"/api/gifts/history/{BROWSER_SESSION_A}/not-an-id"
+        )
+        invalid_selection_body = self.client.post(
+            "/api/gifts/1/select",
+            json={"browser_session_id": "not-a-uuid", "selected_gift_id": 1},
+        )
+        invalid_creation_body = self.client.post(
+            "/api/gifts/recommend/",
+            json=make_api_recommendation_payload("not-a-uuid"),
+        )
+        missing_creation_id = make_api_recommendation_payload()
+        missing_creation_id.pop("browser_session_id")
+        missing_creation_response = self.client.post(
+            "/api/gifts/recommend/",
+            json=missing_creation_id,
+        )
+
+        self.assertEqual(empty_history.status_code, 200)
+        self.assertEqual(empty_history.json(), {
+            "browser_session_id": "33333333-3333-4333-8333-333333333333",
+            "total": 0,
+            "items": [],
+        })
+        self.assertEqual(invalid_browser_id.status_code, 422)
+        self.assertEqual(missing_session.status_code, 404)
+        self.assertEqual(invalid_session_id.status_code, 422)
+        self.assertEqual(invalid_selection_body.status_code, 422)
+        self.assertEqual(invalid_creation_body.status_code, 422)
+        self.assertEqual(missing_creation_response.status_code, 422)
+
+    def test_history_survives_reopening_the_sqlite_database(self) -> None:
+        with TemporaryDirectory() as temporary_directory:
+            database_url = URL.create(
+                "sqlite",
+                database=str(Path(temporary_directory) / "gift-history.sqlite"),
+            )
+            first_engine = create_engine(
+                database_url,
+                connect_args={"check_same_thread": False},
+            )
+            Base.metadata.create_all(bind=first_engine)
+            first_factory = sessionmaker(
+                bind=first_engine,
+                class_=Session,
+                expire_on_commit=False,
+            )
+
+            def override_first_database():
+                database = first_factory()
+                try:
+                    yield database
+                finally:
+                    database.close()
+
+            app.dependency_overrides[get_db] = override_first_database
+            first_client = TestClient(app)
+            try:
+                created = first_client.post(
+                    "/api/gifts/recommend/",
+                    json=make_api_recommendation_payload(),
+                )
+                self.assertEqual(created.status_code, 201)
+                session_id = created.json()["session_id"]
+            finally:
+                first_client.close()
+                first_engine.dispose()
+
+            reopened_engine = create_engine(
+                database_url,
+                connect_args={"check_same_thread": False},
+            )
+            reopened_factory = sessionmaker(
+                bind=reopened_engine,
+                class_=Session,
+                expire_on_commit=False,
+            )
+
+            def override_reopened_database():
+                database = reopened_factory()
+                try:
+                    yield database
+                finally:
+                    database.close()
+
+            app.dependency_overrides[get_db] = override_reopened_database
+            reopened_client = TestClient(app)
+            try:
+                response = reopened_client.get(
+                    f"/api/gifts/history/{BROWSER_SESSION_A}/{session_id}"
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(len(response.json()["recommendations"]), 3)
+                self.assertEqual(len(response.json()["debate"]), 3)
+                self.assertEqual(
+                    response.json()["santa_verdict"]["winning_elf"],
+                    "sentimental",
+                )
+            finally:
+                reopened_client.close()
+                reopened_engine.dispose()
 
 
 if __name__ == "__main__":
