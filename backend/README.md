@@ -220,6 +220,13 @@ them. The obsolete generated-image cache table is removed by an idempotent
 startup migration; gift sessions and their saved recommendation, debate, and
 verdict records are not deleted.
 
+Santa's verdict generation makes up to three attempts for invalid output or
+transient request failures. If a verdict still cannot be generated, the saved
+recommendations and debate remain available. To retry a missing verdict for an
+owned session with a complete saved debate, call
+`POST /api/gifts/history/{browser_session_id}/{session_id}/verdict/retry`.
+Repeated calls return the existing verdict without generating another one.
+
 ### Troubleshooting a `502` response
 
 The API response now distinguishes a rejected key, an unavailable model, a

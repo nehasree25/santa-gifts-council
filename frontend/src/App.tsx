@@ -534,6 +534,7 @@ function App() {
     setResult(null)
     setDetail(null)
     setFormError('')
+    setRetryVerdictError('')
     window.scrollTo({ top: 0, behavior: 'smooth' })
   }
 
@@ -674,6 +675,7 @@ function App() {
     submitLock.current = true
     setIsSubmitting(true)
     setFormError('')
+    setRetryVerdictError('')
     try {
       const response = await createRecommendations({
         browser_session_id: browserSessionId,
