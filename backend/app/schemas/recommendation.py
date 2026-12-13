@@ -44,7 +44,6 @@ class GiftRecommendation(ElfRecommendationContent):
     """A validated recommendation tagged with its backend-assigned elf type."""
 
     elf_type: ElfType
-    image_url: str | None = None
 
 
 class RecipientSummary(BaseModel):

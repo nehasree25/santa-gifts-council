@@ -12,10 +12,6 @@ class Settings(BaseSettings):
     frontend_url: str = "http://localhost:5173"
     groq_api_key: str = ""
     groq_model: str = "openai/gpt-oss-20b"
-    image_generation_enabled: bool = True
-    image_generation_delay: float = 45
-    image_request_timeout: float = 60
-    image_rate_limit_max_retry_delay: float = 90
 
     model_config = SettingsConfigDict(
         env_file=".env",

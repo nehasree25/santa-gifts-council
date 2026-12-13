@@ -40,7 +40,6 @@ from app.services.groq_service import (
     GroqServiceError,
     GroqTimeoutError,
 )
-from app.services.gift_image_service import GiftImageService, gift_image_service
 from app.services.santa_service import (
     SantaService,
     SantaVerdictError,
@@ -54,11 +53,6 @@ router = APIRouter(prefix="/api/gifts", tags=["gift recommendations"])
 def get_elf_service() -> ElfService:
     """Provide the shared elf service; replaceable in tests."""
     return elf_service
-
-
-def get_gift_image_service() -> GiftImageService:
-    """Provide the shared image service; replaceable in tests."""
-    return gift_image_service
 
 
 def get_debate_service() -> DebateService:
@@ -84,7 +78,6 @@ async def recommend_gifts(
     request: RecommendationRequest,
     database: Session = Depends(get_db),
     elves: ElfService = Depends(get_elf_service),
-    images: GiftImageService = Depends(get_gift_image_service),
     debates: DebateService = Depends(get_debate_service),
     santa: SantaService = Depends(get_santa_service),
 ) -> RecommendationResponse:
@@ -130,12 +123,6 @@ async def recommend_gifts(
             detail="Gift recommendations could not be generated. Please try again.",
         ) from None
 
-    image_urls = await images.generate_images(recommendations, database)
-    recommendations = [
-        recommendation.model_copy(update={"image_url": image_url})
-        for recommendation, image_url in zip(recommendations, image_urls, strict=True)
-    ]
-
     session = GiftSession(
         browser_session_id=str(request.browser_session_id),
         recipient_name=request.recipient_name,
@@ -161,7 +148,6 @@ async def recommend_gifts(
                 description=recommendation.description,
                 estimated_price=recommendation.estimated_price,
                 reasoning=recommendation.reasoning,
-                image_url=recommendation.image_url,
                 matched_interests=json.dumps(
                     recommendation.matched_interests,
                     ensure_ascii=False,

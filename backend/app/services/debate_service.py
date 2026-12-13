@@ -60,8 +60,7 @@ class DebateService:
             exclude_none=True,
         )
         recommendation_data = [
-            recommendation.model_dump(exclude={"image_url"})
-            for recommendation in recommendations
+            recommendation.model_dump() for recommendation in recommendations
         ]
 
         for elf_type in ELF_TYPES:

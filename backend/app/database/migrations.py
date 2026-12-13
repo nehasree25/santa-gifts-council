@@ -3,6 +3,15 @@
 from sqlalchemy import Engine, inspect, text
 
 
+def drop_gift_image_cache(engine: Engine) -> None:
+    """Remove obsolete generated-image cache data without touching gift history."""
+    if "gift_image_cache" not in inspect(engine).get_table_names():
+        return
+
+    with engine.begin() as connection:
+        connection.execute(text("DROP TABLE gift_image_cache"))
+
+
 def add_gift_suggestion_image_url(engine: Engine) -> None:
     """Add the optional image URL column without replacing existing records."""
     if engine.dialect.name != "sqlite":

@@ -15,6 +15,7 @@ from app.database.connection import Base, engine
 from app.database.migrations import (
     add_gift_suggestion_history_fields,
     add_gift_suggestion_image_url,
+    drop_gift_image_cache,
 )
 from app.routers.history import router as history_router
 from app.routers.recommendation import router as recommendation_router
@@ -28,7 +29,7 @@ logger = logging.getLogger(__name__)
 async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
     """Create missing database tables before serving requests."""
     Base.metadata.create_all(bind=engine)
-    add_gift_suggestion_image_url(engine)
+    drop_gift_image_cache(engine)
     add_gift_suggestion_image_url(engine)
     add_gift_suggestion_history_fields(engine)
     try:

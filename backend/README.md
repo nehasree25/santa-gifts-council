@@ -1,15 +1,16 @@
 # Santa's Gift Council Backend
 
-A beginner-friendly FastAPI foundation for the gift recommendation app. This
-stage includes the Groq-powered Practical, Sentimental, and Chaotic elves. It
-does not yet include Santa's final verdict, debate logic, or a frontend.
+A FastAPI backend for the gift recommendation app. It includes Groq-powered
+recommendations from the Practical, Sentimental, and Chaotic elves, the elf
+debate, Santa's final verdict, and saved gift history.
 
 ## Project layout
 
 - `app/core/config.py` loads settings from environment variables and `.env`.
 - `app/database/connection.py` creates the SQLAlchemy engine and provides a
   request-scoped database session dependency.
-- `app/models/` defines the three SQLite tables and their relationships.
+- `app/models/` defines the saved gift sessions, recommendations, debate,
+  verdict, and selection tables.
 - `app/schemas/gift.py` defines Pydantic v2 request and response shapes.
 - `app/schemas/recommendation.py` validates recommendation requests and
   responses.
@@ -48,13 +49,6 @@ Python directly instead:
 `.env` is local backend configuration and is ignored by Git. Copy
 `.env.example` to `.env`, then set `GROQ_API_KEY` in that backend-only file.
 Keep your real key private and never put it in React/Vite environment variables.
-Pollinations Classic image generation requires no API key. Its availability
-and anonymous per-IP rate limits are best-effort and may change.
-`IMAGE_GENERATION_ENABLED=True` enables it;
-`IMAGE_GENERATION_DELAY=45` spaces sequential image requests according to the
-documented anonymous limit; `IMAGE_REQUEST_TIMEOUT=60` bounds each HTTP
-request; and `IMAGE_RATE_LIMIT_MAX_RETRY_DELAY=90` caps a single rate-limit
-retry wait.
 
 The configured default, `openai/gpt-oss-20b`, is listed in Groq's production
 model catalog and supports JSON Object Mode. Groq lists Developer-plan rates
@@ -211,29 +205,15 @@ their separate system prompts set different priorities: practical usefulness,
 emotional meaning, and playful originality. Pydantic validates required fields
 and data types; application validation additionally enforces the requested
 elf, budget, and interest list. The session and all three suggestions are then
-committed together in one database transaction.
+committed together in one database transaction. Recommendations do not make
+external image requests or include generated image URLs.
 
-After Groq has returned all three recommendations, the backend requests one
-image per gift from Pollinations Classic using the documented
-`https://image.pollinations.ai/prompt/{URL-encoded prompt}` endpoint and
-supported `width=768` and `height=768` parameters. The prompt uses each gift's
-name and description. Requests are sequential with a configurable delay. HTTP
-429 and rate-limited HTTP 402 responses honor `Retry-After` when available and
-allow at most one bounded retry. Empty, non-image, timed-out, and failed
-responses produce `image_url: null`; the gift recommendations still succeed.
-Set `IMAGE_GENERATION_ENABLED=False` to skip image requests.
-
-The Classic API is anonymous and rate-limited, with no uptime guarantee; its
-terms, limits, and availability may change. The service does not promise that
-image generation is permanently free or always available.
-
-The `gift_suggestions.image_url` column is nullable. On startup, a small
-SQLite migration adds it with `ALTER TABLE` only if it is missing; existing
-recommendation records are retained and receive `NULL` for this new field.
-New image URLs are saved with their suggestions. This endpoint generates an
-image only when creating a new recommendation; it does not regenerate images
-for previously saved records. Pollinations may cache image URLs, and its
-availability and retention behavior are outside this backend's control.
+The nullable `gift_suggestions.image_url` column is retained only for legacy
+history compatibility. Existing values are preserved and may be returned when
+reading an old session, but new recommendations do not populate or render
+them. The obsolete generated-image cache table is removed by an idempotent
+startup migration; gift sessions and their saved recommendation, debate, and
+verdict records are not deleted.
 
 ### Troubleshooting a `502` response
 
@@ -262,10 +242,8 @@ authenticated models endpoint or make a recommendation request after placing
 your own API key in the backend `.env`. Never paste the key into source code,
 React, or a chat message.
 
-## Frontend status
+## Frontend
 
-This workspace currently contains no React/Vite application or recommendation
-card components, so no frontend files were changed. When the frontend is
-available, render each recommendation's `image_url`; show a local Christmas
-fallback when it is `null` or the image's `onError` fires, and use an
-aspect-ratio container with `object-fit: cover` to avoid distortion.
+The React/Vite frontend displays a local Christmas-themed gift illustration
+instead of loading generated or historical image URLs. Static artwork under
+`frontend/public/images/` is used for the workshop, elves, and decorations.

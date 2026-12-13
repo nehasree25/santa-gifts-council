@@ -7,7 +7,6 @@ from collections import deque
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
-from urllib.parse import unquote
 from unittest.mock import AsyncMock, Mock, patch
 
 from fastapi.testclient import TestClient
@@ -17,7 +16,7 @@ from groq import (
     NotFoundError,
     RateLimitError,
 )
-from httpx import ConnectError, Request, Response, TimeoutException
+from httpx import Request, Response
 from sqlalchemy import create_engine, func, inspect, select, text
 from sqlalchemy.engine import URL
 from sqlalchemy.orm import Session, sessionmaker
@@ -27,10 +26,10 @@ from app.database.connection import Base, get_db
 from app.database.migrations import (
     add_gift_suggestion_history_fields,
     add_gift_suggestion_image_url,
+    drop_gift_image_cache,
 )
 from app.main import app
 from app.models.gift_debate_entry import GiftDebateEntry
-from app.models.gift_image_cache import GiftImageCache
 from app.models.gift_selection import GiftSelection
 from app.models.gift_session import GiftSession
 from app.models.gift_suggestion import GiftSuggestion
@@ -38,7 +37,6 @@ from app.models.santa_verdict import SantaVerdict as SantaVerdictRecord
 from app.routers.recommendation import (
     get_debate_service,
     get_elf_service,
-    get_gift_image_service,
     get_santa_service,
 )
 from app.schemas.recommendation import (
@@ -54,14 +52,6 @@ from app.services.elf_service import (
     RecommendationGenerationError,
 )
 from app.services.santa_service import SantaService, SantaVerdictError
-from app.services.gift_image_service import (
-    GiftImageService,
-    _parse_retry_after,
-    build_gift_image_cache_key,
-    build_gift_image_prompt,
-    generate_gift_image,
-    get_cached_gift_image,
-)
 from app.services.groq_service import (
     GroqModelUnavailableError,
     GroqNotConfiguredError,
@@ -172,36 +162,6 @@ def make_api_recommendation_payload(
     }
 
 
-def make_image_response(
-    status_code: int = 200,
-    *,
-    content_type: str = "image/jpeg",
-    content: bytes = b"\xff\xd8test-image",
-    headers: dict[str, str] | None = None,
-    url: str = "https://image.pollinations.ai/prompt/test?width=768&height=768",
-) -> Response:
-    response_headers = {"Content-Type": content_type}
-    if headers:
-        response_headers.update(headers)
-    return Response(
-        status_code=status_code,
-        headers=response_headers,
-        content=content,
-        request=Request("GET", url),
-    )
-
-
-def make_fake_image_client(side_effect: Any) -> AsyncMock:
-    """Create an async HTTP client test double."""
-    fake_client = AsyncMock()
-    if isinstance(side_effect, (list, tuple, BaseException)):
-        fake_client.get.side_effect = side_effect
-    else:
-        fake_client.get.return_value = side_effect
-    fake_client.__aenter__.return_value = fake_client
-    return fake_client
-
-
 def make_debate_entries(
     recommendations: list[GiftRecommendation],
 ) -> list[DebateEntry]:
@@ -267,7 +227,7 @@ class ElfServiceTests(unittest.IsolatedAsyncioTestCase):
 
                 self.assertEqual(result.elf_type, elf_type)
                 self.assertEqual(
-                    set(result.model_dump()) - {"elf_type", "image_url"},
+                    set(result.model_dump()) - {"elf_type"},
                     {
                         "gift_name",
                         "description",
@@ -604,802 +564,6 @@ class GroqServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("test-secret", str(caught.exception))
 
 
-class GiftImageServiceTests(unittest.IsolatedAsyncioTestCase):
-    def setUp(self) -> None:
-        self.engine = create_engine(
-            "sqlite://",
-            connect_args={"check_same_thread": False},
-            poolclass=StaticPool,
-        )
-        Base.metadata.create_all(bind=self.engine)
-        self.session_factory = sessionmaker(
-            bind=self.engine,
-            class_=Session,
-            expire_on_commit=False,
-        )
-        self.addCleanup(self.engine.dispose)
-        self.session_local_patch = patch(
-            "app.services.gift_image_service.SessionLocal",
-            self.session_factory,
-        )
-        self.session_local_patch.start()
-        self.addCleanup(self.session_local_patch.stop)
-
-    def test_cache_key_is_normalized_and_description_specific(self) -> None:
-        self.assertEqual(
-            build_gift_image_cache_key(" Garden Journal ", "Leather cover"),
-            build_gift_image_cache_key("garden journal", "Leather cover "),
-        )
-        self.assertNotEqual(
-            build_gift_image_cache_key("Garden Journal", "Leather cover"),
-            build_gift_image_cache_key("Garden Journal", "Wooden cover"),
-        )
-
-    async def test_successful_image_is_cached_and_reused_without_pollinations(self) -> None:
-        fake_client = make_fake_image_client(make_image_response())
-        recommendation = GiftRecommendation.model_validate(
-            make_recommendation("practical", "Leather Garden Journal")
-        )
-        with (
-            patch(
-                "app.services.gift_image_service.settings.image_generation_enabled",
-                True,
-            ),
-            patch(
-                "app.services.gift_image_service.httpx.AsyncClient",
-                return_value=fake_client,
-            ),
-        ):
-            service = GiftImageService()
-            first_result = await service.generate_images([recommendation])
-            second_result = await service.generate_images([recommendation])
-
-        self.assertEqual(first_result, [second_result[0]])
-        self.assertEqual(fake_client.get.await_count, 1)
-        with self.session_factory() as database:
-            self.assertEqual(
-                database.scalar(select(func.count()).select_from(GiftImageCache)),
-                1,
-            )
-            self.assertEqual(
-                get_cached_gift_image(
-                    recommendation.gift_name,
-                    recommendation.description,
-                    database,
-                ),
-                first_result[0],
-            )
-
-    async def test_same_name_with_different_description_gets_separate_images(
-        self,
-    ) -> None:
-        fake_client = make_fake_image_client(
-            [
-                make_image_response(
-                    url="https://image.pollinations.ai/prompt/leather-journal"
-                ),
-                make_image_response(
-                    url="https://image.pollinations.ai/prompt/wooden-journal"
-                ),
-            ]
-        )
-        leather_gift = GiftRecommendation.model_validate(
-            make_recommendation("practical", "Garden Journal")
-        )
-        wooden_data = make_recommendation("sentimental", "Garden Journal")
-        wooden_data["description"] = "A handmade wooden journal for gardening."
-        wooden_gift = GiftRecommendation.model_validate(wooden_data)
-        with (
-            patch(
-                "app.services.gift_image_service.settings.image_generation_enabled",
-                True,
-            ),
-            patch(
-                "app.services.gift_image_service.httpx.AsyncClient",
-                return_value=fake_client,
-            ),
-            patch(
-                "app.services.gift_image_service.asyncio.sleep",
-                new_callable=AsyncMock,
-            ),
-        ):
-            image_urls = await GiftImageService().generate_images(
-                [leather_gift, wooden_gift]
-            )
-
-        self.assertEqual(fake_client.get.await_count, 2)
-        self.assertEqual(
-            image_urls,
-            [
-                "https://image.pollinations.ai/prompt/leather-journal",
-                "https://image.pollinations.ai/prompt/wooden-journal",
-            ],
-        )
-        self.assertNotEqual(
-            build_gift_image_cache_key(
-                leather_gift.gift_name,
-                leather_gift.description,
-            ),
-            build_gift_image_cache_key(
-                wooden_gift.gift_name,
-                wooden_gift.description,
-            ),
-        )
-
-    async def test_failed_image_is_not_written_to_success_cache(self) -> None:
-        fake_client = make_fake_image_client(
-            [
-                make_image_response(
-                    503,
-                    content_type="text/plain",
-                    content=b"temporarily unavailable",
-                )
-                for _ in range(3)
-            ]
-        )
-        with (
-            patch(
-                "app.services.gift_image_service.settings.image_generation_enabled",
-                True,
-            ),
-            patch(
-                "app.services.gift_image_service.httpx.AsyncClient",
-                return_value=fake_client,
-            ),
-            patch(
-                "app.services.gift_image_service.asyncio.sleep",
-                new_callable=AsyncMock,
-            ),
-        ):
-            image_url = await generate_gift_image(
-                "Uncached gift",
-                "A special gift that may be retried later.",
-            )
-
-        self.assertIsNone(image_url)
-        with self.session_factory() as database:
-            self.assertEqual(
-                database.scalar(select(func.count()).select_from(GiftImageCache)),
-                0,
-            )
-
-    async def test_concurrent_requests_for_same_gift_share_one_generation(self) -> None:
-        fake_client = make_fake_image_client(make_image_response())
-        database_one = self.session_factory()
-        database_two = self.session_factory()
-        try:
-            with (
-                patch(
-                    "app.services.gift_image_service.settings.image_generation_enabled",
-                    True,
-                ),
-                patch(
-                    "app.services.gift_image_service.httpx.AsyncClient",
-                    return_value=fake_client,
-                ),
-            ):
-                results = await asyncio.gather(
-                    generate_gift_image(
-                        "Shared gift",
-                        "A matching product description.",
-                        database=database_one,
-                    ),
-                    generate_gift_image(
-                        "Shared gift",
-                        "A matching product description.",
-                        database=database_two,
-                    ),
-                )
-
-            self.assertEqual(results[0], results[1])
-            self.assertEqual(fake_client.get.await_count, 1)
-            self.assertEqual(
-                database_one.scalar(select(func.count()).select_from(GiftImageCache)),
-                1,
-            )
-        finally:
-            database_one.close()
-            database_two.close()
-
-    async def test_cache_survives_reopening_a_file_backed_database(self) -> None:
-        fake_client = make_fake_image_client(make_image_response())
-        with TemporaryDirectory() as temporary_directory:
-            database_url = URL.create(
-                "sqlite",
-                database=str(Path(temporary_directory) / "gift-image-cache.sqlite"),
-            )
-            first_engine = create_engine(
-                database_url,
-                connect_args={"check_same_thread": False},
-            )
-            Base.metadata.create_all(bind=first_engine)
-            first_factory = sessionmaker(
-                bind=first_engine,
-                class_=Session,
-                expire_on_commit=False,
-            )
-            try:
-                with (
-                    patch(
-                        "app.services.gift_image_service.settings.image_generation_enabled",
-                        True,
-                    ),
-                    patch(
-                        "app.services.gift_image_service.httpx.AsyncClient",
-                        return_value=fake_client,
-                    ) as client_factory,
-                ):
-                    with first_factory() as database:
-                        first_image = await generate_gift_image(
-                            "Persisted gift",
-                            "An exact description for reuse.",
-                            database=database,
-                        )
-                    self.assertEqual(
-                        first_image,
-                        "https://image.pollinations.ai/prompt/test?width=768&height=768",
-                    )
-                    first_engine.dispose()
-                    reopened_engine = create_engine(
-                        database_url,
-                        connect_args={"check_same_thread": False},
-                    )
-                    try:
-                        reopened_factory = sessionmaker(
-                            bind=reopened_engine,
-                            class_=Session,
-                            expire_on_commit=False,
-                        )
-                        with reopened_factory() as reopened_database:
-                            reused_image = await generate_gift_image(
-                                "Persisted gift",
-                                "An exact description for reuse.",
-                                database=reopened_database,
-                            )
-                        self.assertEqual(reused_image, first_image)
-                    finally:
-                        reopened_engine.dispose()
-                    client_factory.assert_called_once()
-                    self.assertEqual(fake_client.get.await_count, 1)
-            finally:
-                first_engine.dispose()
-
-    async def test_generates_encoded_prompt_and_validates_image_response(self) -> None:
-        fake_client = make_fake_image_client(make_image_response())
-        with (
-            patch(
-                "app.services.gift_image_service.settings.image_generation_enabled",
-                True,
-            ),
-            patch(
-                "app.services.gift_image_service.settings.image_request_timeout",
-                17,
-            ),
-            patch(
-                "app.services.gift_image_service.httpx.AsyncClient",
-                return_value=fake_client,
-            ) as client_factory,
-        ):
-            image_url = await generate_gift_image(
-                "Garden/Kit & More",
-                "Useful gift for gardening.",
-            )
-
-        self.assertEqual(
-            image_url,
-            "https://image.pollinations.ai/prompt/test?width=768&height=768",
-        )
-        client_factory.assert_called_once_with(timeout=17, follow_redirects=True)
-        request_url = fake_client.get.await_args.args[0]
-        self.assertIn("%2F", request_url)
-        self.assertIn("%26", request_url)
-        self.assertIn("%20", request_url)
-        encoded_prompt = request_url.split("/prompt/", 1)[1]
-        self.assertEqual(
-            unquote(encoded_prompt),
-            build_gift_image_prompt(
-                "Garden/Kit & More",
-                "Useful gift for gardening.",
-            ),
-        )
-        self.assertEqual(fake_client.get.await_args.kwargs["params"], {
-            "width": 768,
-            "height": 768,
-        })
-
-    async def test_generates_sequentially_with_configured_delay(self) -> None:
-        fake_client = make_fake_image_client(
-            [
-                make_image_response(
-                    url=f"https://image.pollinations.ai/prompt/{elf_type}"
-                )
-                for elf_type in ELF_TYPES
-            ]
-        )
-        recommendations = [
-            GiftRecommendation.model_validate(
-                make_recommendation(elf_type, f"{elf_type.title()} Gift")
-            )
-            for elf_type in ELF_TYPES
-        ]
-        with (
-            patch(
-                "app.services.gift_image_service.settings.image_generation_enabled",
-                True,
-            ),
-            patch(
-                "app.services.gift_image_service.settings.image_generation_delay",
-                45,
-            ),
-            patch(
-                "app.services.gift_image_service.httpx.AsyncClient",
-                return_value=fake_client,
-            ),
-            patch(
-                "app.services.gift_image_service.asyncio.sleep",
-                new_callable=AsyncMock,
-            ) as sleep,
-        ):
-            image_urls = await GiftImageService().generate_images(recommendations)
-
-        self.assertEqual(len(image_urls), 3)
-        self.assertTrue(all(image_urls))
-        self.assertEqual(
-            image_urls,
-            [
-                "https://image.pollinations.ai/prompt/practical",
-                "https://image.pollinations.ai/prompt/sentimental",
-                "https://image.pollinations.ai/prompt/chaotic",
-            ],
-        )
-        self.assertEqual(fake_client.get.await_count, 3)
-        request_urls = [
-            unquote(call.args[0])
-            for call in fake_client.get.await_args_list
-        ]
-        self.assertIn("Practical Gift", request_urls[0])
-        self.assertIn("Sentimental Gift", request_urls[1])
-        self.assertIn("Chaotic Gift", request_urls[2])
-        self.assertIn("Gardening", request_urls[0])
-        self.assertIn("A thoughtful practical gift", request_urls[0])
-        self.assertIn("A thoughtful sentimental gift", request_urls[1])
-        self.assertIn("A thoughtful chaotic gift", request_urls[2])
-        self.assertTrue(all("realistic" in prompt.lower() for prompt in request_urls))
-        self.assertIn("useful, orderly professional presentation", request_urls[0])
-        self.assertIn("warm, thoughtful, premium presentation", request_urls[1])
-        self.assertIn("creative, surprising composition", request_urls[2])
-        self.assertEqual([call.args[0] for call in sleep.await_args_list], [45, 45])
-
-    async def test_failed_image_does_not_block_later_recommendations(self) -> None:
-        fake_client = make_fake_image_client(
-            [
-                make_image_response(),
-                make_image_response(503, content_type="text/plain", content=b"down"),
-                make_image_response(503, content_type="text/plain", content=b"down"),
-                make_image_response(503, content_type="text/plain", content=b"down"),
-                make_image_response(),
-            ]
-        )
-        recommendations = [
-            GiftRecommendation.model_validate(
-                make_recommendation(elf_type, f"{elf_type.title()} Gift")
-            )
-            for elf_type in ELF_TYPES
-        ]
-        with (
-            patch(
-                "app.services.gift_image_service.settings.image_generation_enabled",
-                True,
-            ),
-            patch(
-                "app.services.gift_image_service.settings.image_generation_delay",
-                0,
-            ),
-            patch(
-                "app.services.gift_image_service.httpx.AsyncClient",
-                return_value=fake_client,
-            ),
-            patch(
-                "app.services.gift_image_service.asyncio.sleep",
-                new_callable=AsyncMock,
-            ) as sleep,
-        ):
-            image_urls = await GiftImageService().generate_images(recommendations)
-
-        self.assertEqual(
-            image_urls,
-            [
-                "https://image.pollinations.ai/prompt/test?width=768&height=768",
-                None,
-                "https://image.pollinations.ai/prompt/test?width=768&height=768",
-            ],
-        )
-        self.assertEqual(fake_client.get.await_count, 5)
-        self.assertEqual(
-            [call.args[0] for call in sleep.await_args_list],
-            [45, 3, 6, 45],
-        )
-
-    async def test_503_retries_after_three_seconds_then_succeeds(self) -> None:
-        fake_client = make_fake_image_client(
-            [
-                make_image_response(503, content_type="text/plain", content=b"busy"),
-                make_image_response(),
-            ]
-        )
-        with (
-            patch(
-                "app.services.gift_image_service.settings.image_generation_enabled",
-                True,
-            ),
-            patch(
-                "app.services.gift_image_service.settings.image_rate_limit_max_retry_delay",
-                60,
-            ),
-            patch(
-                "app.services.gift_image_service.httpx.AsyncClient",
-                return_value=fake_client,
-            ),
-            patch(
-                "app.services.gift_image_service.asyncio.sleep",
-                new_callable=AsyncMock,
-            ) as sleep,
-        ):
-            image_url = await generate_gift_image("Gift", "A suitable gift.")
-
-        self.assertIsNotNone(image_url)
-        self.assertEqual(fake_client.get.await_count, 2)
-        sleep.assert_awaited_once_with(3)
-
-    async def test_502_and_504_are_retried(self) -> None:
-        for status_code in (502, 504):
-            with self.subTest(status_code=status_code):
-                fake_client = make_fake_image_client(
-                    [
-                        make_image_response(
-                            status_code,
-                            content_type="text/plain",
-                            content=b"temporarily unavailable",
-                        ),
-                        make_image_response(),
-                    ]
-                )
-                with (
-                    patch(
-                        "app.services.gift_image_service.settings.image_generation_enabled",
-                        True,
-                    ),
-                    patch(
-                        "app.services.gift_image_service.httpx.AsyncClient",
-                        return_value=fake_client,
-                    ),
-                    patch(
-                        "app.services.gift_image_service.asyncio.sleep",
-                        new_callable=AsyncMock,
-                    ) as sleep,
-                ):
-                    image_url = await generate_gift_image(
-                        f"Gift for HTTP {status_code}",
-                        f"A suitable gift after HTTP {status_code}.",
-                    )
-
-                self.assertIsNotNone(image_url)
-                self.assertEqual(fake_client.get.await_count, 2)
-                sleep.assert_awaited_once_with(3)
-
-    async def test_429_respects_retry_after_and_retries_with_backoff(self) -> None:
-        fake_client = make_fake_image_client(
-            [
-                make_image_response(
-                    429,
-                    content_type="text/plain",
-                    content=b"rate limited",
-                    headers={"Retry-After": "5"},
-                ),
-                make_image_response(),
-            ]
-        )
-        with (
-            patch(
-                "app.services.gift_image_service.settings.image_generation_enabled",
-                True,
-            ),
-            patch(
-                "app.services.gift_image_service.settings.image_generation_delay",
-                1,
-            ),
-            patch(
-                "app.services.gift_image_service.settings.image_rate_limit_max_retry_delay",
-                60,
-            ),
-            patch(
-                "app.services.gift_image_service.httpx.AsyncClient",
-                return_value=fake_client,
-            ),
-            patch(
-                "app.services.gift_image_service.asyncio.sleep",
-                new_callable=AsyncMock,
-            ) as sleep,
-        ):
-            image_url = await generate_gift_image("Gift", "A suitable gift.")
-
-        self.assertEqual(
-            image_url,
-            "https://image.pollinations.ai/prompt/test?width=768&height=768",
-        )
-        self.assertEqual(fake_client.get.await_count, 2)
-        sleep.assert_awaited_once_with(5)
-
-    async def test_402_retries_only_when_retry_after_is_provided(self) -> None:
-        fake_client = make_fake_image_client(
-            [
-                make_image_response(
-                    402,
-                    content_type="application/json",
-                    content=b'{"error":"rate limited"}',
-                    headers={"Retry-After": "2"},
-                ),
-                make_image_response(),
-            ]
-        )
-        with (
-            patch(
-                "app.services.gift_image_service.settings.image_generation_enabled",
-                True,
-            ),
-            patch(
-                "app.services.gift_image_service.settings.image_generation_delay",
-                1,
-            ),
-            patch(
-                "app.services.gift_image_service.settings.image_rate_limit_max_retry_delay",
-                60,
-            ),
-            patch(
-                "app.services.gift_image_service.httpx.AsyncClient",
-                return_value=fake_client,
-            ),
-            patch(
-                "app.services.gift_image_service.asyncio.sleep",
-                new_callable=AsyncMock,
-            ) as sleep,
-        ):
-            image_url = await generate_gift_image("Gift", "A suitable gift.")
-
-        self.assertIsNotNone(image_url)
-        self.assertEqual(fake_client.get.await_count, 2)
-        sleep.assert_awaited_once_with(3)
-
-    async def test_rate_limit_wait_above_cap_skips_retry(self) -> None:
-        fake_client = make_fake_image_client(
-            [
-                make_image_response(
-                    429,
-                    content_type="text/plain",
-                    content=b"rate limited",
-                    headers={"Retry-After": "100"},
-                )
-            ]
-        )
-        with (
-            patch(
-                "app.services.gift_image_service.settings.image_generation_enabled",
-                True,
-            ),
-            patch(
-                "app.services.gift_image_service.settings.image_generation_delay",
-                1,
-            ),
-            patch(
-                "app.services.gift_image_service.settings.image_rate_limit_max_retry_delay",
-                10,
-            ),
-            patch(
-                "app.services.gift_image_service.httpx.AsyncClient",
-                return_value=fake_client,
-            ),
-            patch(
-                "app.services.gift_image_service.asyncio.sleep",
-                new_callable=AsyncMock,
-            ) as sleep,
-        ):
-            image_url = await generate_gift_image("Gift", "A suitable gift.")
-
-        self.assertIsNone(image_url)
-        self.assertEqual(fake_client.get.await_count, 1)
-        sleep.assert_not_awaited()
-
-    async def test_missing_retry_after_on_402_skips_image(self) -> None:
-        fake_client = make_fake_image_client(
-            make_image_response(
-                402,
-                content_type="application/json",
-                content=b'{"error":"payment required"}',
-            )
-        )
-        with (
-            patch(
-                "app.services.gift_image_service.settings.image_generation_enabled",
-                True,
-            ),
-            patch(
-                "app.services.gift_image_service.httpx.AsyncClient",
-                return_value=fake_client,
-            ),
-        ):
-            image_url = await generate_gift_image("Gift", "A suitable gift.")
-
-        self.assertIsNone(image_url)
-        self.assertEqual(fake_client.get.await_count, 1)
-
-    async def test_503_on_all_attempts_returns_none_after_two_retries(self) -> None:
-        fake_client = make_fake_image_client(
-            make_image_response(503, content_type="text/plain", content=b"busy")
-        )
-        with (
-            patch(
-                "app.services.gift_image_service.settings.image_generation_enabled",
-                True,
-            ),
-            patch(
-                "app.services.gift_image_service.httpx.AsyncClient",
-                return_value=fake_client,
-            ),
-            patch(
-                "app.services.gift_image_service.asyncio.sleep",
-                new_callable=AsyncMock,
-            ) as sleep,
-        ):
-            image_url = await generate_gift_image("Gift", "A suitable gift.")
-
-        self.assertIsNone(image_url)
-        self.assertEqual(fake_client.get.await_count, 3)
-        self.assertEqual([call.args[0] for call in sleep.await_args_list], [3, 6])
-
-    async def test_connection_errors_and_timeouts_retry_twice(self) -> None:
-        for failure in (
-            ConnectError("connection failed"),
-            TimeoutException("request timed out"),
-        ):
-            with self.subTest(failure=type(failure).__name__):
-                fake_client = make_fake_image_client(failure)
-                with (
-                    patch(
-                        "app.services.gift_image_service.settings.image_generation_enabled",
-                        True,
-                    ),
-                    patch(
-                        "app.services.gift_image_service.httpx.AsyncClient",
-                        return_value=fake_client,
-                    ),
-                    patch(
-                        "app.services.gift_image_service.asyncio.sleep",
-                        new_callable=AsyncMock,
-                    ) as sleep,
-                ):
-                    image_url = await generate_gift_image(
-                        "Gift",
-                        "A suitable gift.",
-                    )
-
-                self.assertIsNone(image_url)
-                self.assertEqual(fake_client.get.await_count, 3)
-                self.assertEqual(
-                    [call.args[0] for call in sleep.await_args_list],
-                    [3, 6],
-                )
-
-    async def test_initial_timeout_can_recover_on_retry(self) -> None:
-        fake_client = make_fake_image_client(
-            [
-                TimeoutException("request timed out"),
-                make_image_response(),
-            ]
-        )
-        with (
-            patch(
-                "app.services.gift_image_service.settings.image_generation_enabled",
-                True,
-            ),
-            patch(
-                "app.services.gift_image_service.httpx.AsyncClient",
-                return_value=fake_client,
-            ),
-            patch(
-                "app.services.gift_image_service.asyncio.sleep",
-                new_callable=AsyncMock,
-            ) as sleep,
-        ):
-            image_url = await generate_gift_image("Gift", "A suitable gift.")
-
-        self.assertIsNotNone(image_url)
-        self.assertEqual(fake_client.get.await_count, 2)
-        sleep.assert_awaited_once_with(3)
-
-    async def test_permanent_and_invalid_responses_are_not_retried(self) -> None:
-        invalid_responses = [
-            make_image_response(400, content_type="text/plain", content=b"invalid"),
-            make_image_response(
-                content_type="text/html",
-                content=b"<html>not an image</html>",
-            ),
-            make_image_response(content=b""),
-            Mock(
-                status_code=200,
-                headers={"Content-Type": "image/jpeg"},
-                content=b"\xff\xd8test-image",
-                url="ftp://example.test/gift.jpg",
-            ),
-        ]
-        for invalid_response in invalid_responses:
-            with self.subTest(response=type(invalid_response).__name__):
-                fake_client = make_fake_image_client(invalid_response)
-                with (
-                    patch(
-                        "app.services.gift_image_service.settings.image_generation_enabled",
-                        True,
-                    ),
-                    patch(
-                        "app.services.gift_image_service.httpx.AsyncClient",
-                        return_value=fake_client,
-                    ),
-                    patch(
-                        "app.services.gift_image_service.asyncio.sleep",
-                        new_callable=AsyncMock,
-                    ) as sleep,
-                ):
-                    image_url = await generate_gift_image(
-                        "Gift",
-                        "A suitable gift.",
-                    )
-
-                self.assertIsNone(image_url)
-                self.assertEqual(fake_client.get.await_count, 1)
-                sleep.assert_not_awaited()
-
-    async def test_disabled_image_generation_skips_http(self) -> None:
-        fake_client = make_fake_image_client([])
-        with (
-            patch(
-                "app.services.gift_image_service.settings.image_generation_enabled",
-                False,
-            ),
-            patch(
-                "app.services.gift_image_service.httpx.AsyncClient",
-                return_value=fake_client,
-            ) as client_factory,
-        ):
-            image_url = await generate_gift_image("Gift", "A suitable gift.")
-
-        self.assertIsNone(image_url)
-        client_factory.assert_not_called()
-
-    def test_retry_after_parses_seconds_and_rejects_invalid_values(self) -> None:
-        self.assertEqual(_parse_retry_after("3"), 3)
-        self.assertIsNone(_parse_retry_after("not-a-date"))
-
-    def test_image_prompt_is_product_specific_and_distinct_by_elf(self) -> None:
-        practical = build_gift_image_prompt(
-            "Garden Tools",
-            "A compact set of hand trowels and pruning shears for a gardener.",
-            ["Gardening"],
-            "practical",
-        )
-        chaotic = build_gift_image_prompt(
-            "Garden Tools",
-            "A compact set of hand trowels and pruning shears for a gardener.",
-            ["Gardening"],
-            "chaotic",
-        )
-
-        self.assertIn("Garden Tools", practical)
-        self.assertIn("Gardening", practical)
-        self.assertIn("photograph", practical)
-        self.assertIn("accurate product shape and proportions", practical)
-        self.assertIn("readable text", practical)
-        self.assertNotEqual(practical, chaotic)
-
-
 class DebateServiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_each_elf_defends_a_gift_and_challenges_another(self) -> None:
         recommendations = [
@@ -1561,6 +725,49 @@ class GiftSuggestionMigrationTests(unittest.TestCase):
         finally:
             engine.dispose()
 
+    def test_removes_obsolete_image_cache_without_touching_gift_history(self) -> None:
+        engine = create_engine("sqlite://")
+        try:
+            with engine.begin() as connection:
+                connection.execute(
+                    text(
+                        "CREATE TABLE gift_image_cache "
+                        "(id INTEGER PRIMARY KEY, image_url TEXT NOT NULL)"
+                    )
+                )
+                connection.execute(
+                    text(
+                        "CREATE TABLE gift_suggestions "
+                        "(id INTEGER PRIMARY KEY, gift_name TEXT NOT NULL)"
+                    )
+                )
+                connection.execute(
+                    text(
+                        "INSERT INTO gift_image_cache (id, image_url) "
+                        "VALUES (1, 'https://example.test/obsolete.png')"
+                    )
+                )
+                connection.execute(
+                    text(
+                        "INSERT INTO gift_suggestions (id, gift_name) "
+                        "VALUES (1, 'Saved gift')"
+                    )
+                )
+
+            drop_gift_image_cache(engine)
+            drop_gift_image_cache(engine)
+
+            self.assertNotIn("gift_image_cache", inspect(engine).get_table_names())
+            with engine.connect() as connection:
+                self.assertEqual(
+                    connection.execute(
+                        text("SELECT gift_name FROM gift_suggestions WHERE id = 1")
+                    ).scalar_one(),
+                    "Saved gift",
+                )
+        finally:
+            engine.dispose()
+
     def test_adds_history_fields_without_losing_existing_rows(self) -> None:
         engine = create_engine("sqlite://")
         try:
@@ -1633,18 +840,6 @@ class RecommendationEndpointTests(unittest.TestCase):
                     for elf_type in ELF_TYPES
                 ]
 
-        class StubGiftImageService:
-            async def generate_images(
-                self,
-                recommendations: list[GiftRecommendation],
-                database: Session,
-            ) -> list[str | None]:
-                return [
-                    "https://image.pollinations.ai/prompt/"
-                    f"{recommendation.elf_type}"
-                    for recommendation in recommendations
-                ]
-
         class StubDebateService:
             async def generate_debate(
                 self,
@@ -1669,7 +864,6 @@ class RecommendationEndpointTests(unittest.TestCase):
 
         app.dependency_overrides[get_db] = override_get_db
         app.dependency_overrides[get_elf_service] = StubElfService
-        app.dependency_overrides[get_gift_image_service] = StubGiftImageService
         app.dependency_overrides[get_debate_service] = StubDebateService
         app.dependency_overrides[get_santa_service] = StubSantaService
         self.client = TestClient(app)
@@ -1713,9 +907,8 @@ class RecommendationEndpointTests(unittest.TestCase):
         self.assertEqual(len(response.json()["debate"]), 3)
         self.assertEqual(response.json()["santa_verdict_status"], "available")
         self.assertEqual(response.json()["santa_verdict"]["winning_elf"], "sentimental")
-        self.assertEqual(
-            response.json()["recommendations"][0]["image_url"],
-            "https://image.pollinations.ai/prompt/practical",
+        self.assertTrue(
+            all("image_url" not in item for item in response.json()["recommendations"])
         )
         with self.session_factory() as database:
             self.assertEqual(
@@ -1741,11 +934,7 @@ class RecommendationEndpointTests(unittest.TestCase):
             ).all()
             self.assertEqual(
                 [suggestion.image_url for suggestion in saved_suggestions],
-                [
-                    "https://image.pollinations.ai/prompt/practical",
-                    "https://image.pollinations.ai/prompt/sentimental",
-                    "https://image.pollinations.ai/prompt/chaotic",
-                ],
+                [None, None, None],
             )
             selected_suggestion = saved_suggestions[1]
             database.add(
@@ -1844,35 +1033,6 @@ class RecommendationEndpointTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 502)
         self.assertIn("model is unavailable", response.json()["detail"])
-
-    def test_missing_image_urls_do_not_fail_recommendation_request(self) -> None:
-        class NoImagesAvailable:
-            async def generate_images(
-                self,
-                recommendations: list[GiftRecommendation],
-                database: Session,
-            ) -> list[str | None]:
-                return [None] * len(recommendations)
-
-        app.dependency_overrides[get_gift_image_service] = NoImagesAvailable
-        response = self.client.post(
-            "/api/gifts/recommend/",
-            json={
-                "browser_session_id": BROWSER_SESSION_A,
-                "recipient_name": "Father",
-                "relationship": "Father",
-                "recipient_interests": ["Gardening"],
-                "budget": 2000,
-                "currency": "INR",
-                "occasion": "Christmas",
-            },
-        )
-
-        self.assertEqual(response.status_code, 201)
-        self.assertEqual(
-            [item["image_url"] for item in response.json()["recommendations"]],
-            [None, None, None],
-        )
 
     def test_debate_failure_preserves_recommendations_without_inventing_winner(
         self,
@@ -1998,6 +1158,16 @@ class RecommendationEndpointTests(unittest.TestCase):
         session_id = created.json()["session_id"]
         detail_url = f"/api/gifts/history/{BROWSER_SESSION_A}/{session_id}"
 
+        with self.session_factory() as database:
+            suggestions = database.scalars(
+                select(GiftSuggestion)
+                .where(GiftSuggestion.session_id == session_id)
+                .order_by(GiftSuggestion.id)
+            ).all()
+            suggestion = suggestions[0]
+            suggestion.image_url = "https://legacy.example/gifts/saved.png"
+            database.commit()
+
         detail = self.client.get(detail_url)
 
         self.assertEqual(detail.status_code, 200)
@@ -2007,7 +1177,7 @@ class RecommendationEndpointTests(unittest.TestCase):
         self.assertEqual(len(detail_data["recommendations"]), 3)
         self.assertEqual(
             detail_data["recommendations"][0]["image_url"],
-            "https://image.pollinations.ai/prompt/practical",
+            "https://legacy.example/gifts/saved.png",
         )
         self.assertEqual(
             detail_data["recommendations"][0]["matched_interests"],
@@ -2229,60 +1399,6 @@ class RecommendationEndpointTests(unittest.TestCase):
             finally:
                 reopened_client.close()
                 reopened_engine.dispose()
-
-    def test_identical_gifts_reuse_image_cache_across_browser_sessions(self) -> None:
-        fake_client = make_fake_image_client(
-            [
-                make_image_response(url=f"https://image.pollinations.ai/prompt/{index}")
-                for index in range(3)
-            ]
-        )
-
-        class DatabaseBackedImageService:
-            async def generate_images(
-                self,
-                recommendations: list[GiftRecommendation],
-                database: Session,
-            ) -> list[str | None]:
-                return await GiftImageService().generate_images(
-                    recommendations,
-                    database,
-                )
-
-        app.dependency_overrides[get_gift_image_service] = DatabaseBackedImageService
-        with (
-            patch(
-                "app.services.gift_image_service.settings.image_generation_enabled",
-                True,
-            ),
-            patch(
-                "app.services.gift_image_service.httpx.AsyncClient",
-                return_value=fake_client,
-            ),
-            patch(
-                "app.services.gift_image_service.asyncio.sleep",
-                new_callable=AsyncMock,
-            ),
-        ):
-            first_browser = self.create_recommendation(BROWSER_SESSION_A)
-            second_browser = self.create_recommendation(BROWSER_SESSION_B)
-
-        self.assertEqual(first_browser.status_code, 201)
-        self.assertEqual(second_browser.status_code, 201)
-        first_urls = [
-            item["image_url"] for item in first_browser.json()["recommendations"]
-        ]
-        second_urls = [
-            item["image_url"] for item in second_browser.json()["recommendations"]
-        ]
-        self.assertEqual(first_urls, second_urls)
-        self.assertEqual(fake_client.get.await_count, 3)
-        with self.session_factory() as database:
-            self.assertEqual(
-                database.scalar(select(func.count()).select_from(GiftImageCache)),
-                3,
-            )
-
 
 if __name__ == "__main__":
     unittest.main()

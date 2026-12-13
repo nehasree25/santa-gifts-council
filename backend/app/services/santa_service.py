@@ -61,8 +61,7 @@ class SantaService:
                 exclude_none=True,
             ),
             "recommendations": [
-                recommendation.model_dump(exclude={"image_url"})
-                for recommendation in recommendations
+                recommendation.model_dump() for recommendation in recommendations
             ],
             "elf_arguments": [
                 entry.model_dump()
