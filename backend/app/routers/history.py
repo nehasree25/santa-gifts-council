@@ -9,6 +9,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, load_only
 
 from app.database.connection import get_db
+from app.core.timestamps import as_utc
 from app.models.gift_debate_entry import GiftDebateEntry
 from app.models.gift_selection import GiftSelection
 from app.models.gift_session import GiftSession
@@ -135,7 +136,7 @@ def get_gift_history(
                 budget=session.budget,
                 currency=session.currency,
                 occasion=session.occasion,
-                created_at=session.created_at,
+                created_at=as_utc(session.created_at),
                 number_of_recommendations=recommendation_counts.get(session.id, 0),
                 selected_gift_id=selection[0] if selection else None,
                 selected_gift_name=selection[1] if selection else None,
@@ -287,7 +288,7 @@ def get_gift_history_detail(
         currency=session.currency,
         occasion=session.occasion,
         additional_preferences=session.additional_preferences,
-        created_at=session.created_at,
+        created_at=as_utc(session.created_at),
         recommendations=recommendations,
         debate=debate,
         santa_verdict=verdict,

@@ -4,6 +4,7 @@ import asyncio
 import json
 import unittest
 from collections import deque
+from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -902,6 +903,9 @@ class RecommendationEndpointTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 201)
         self.assertEqual(len(response.json()["recommendations"]), 3)
+        created_at = datetime.fromisoformat(response.json()["created_at"])
+        self.assertIsNotNone(created_at.tzinfo)
+        self.assertEqual(created_at.utcoffset(), timezone.utc.utcoffset(created_at))
         self.assertEqual(response.json()["recipient"]["recipient_name"], "Father")
         self.assertEqual(response.json()["debate_status"], "available")
         self.assertEqual(len(response.json()["debate"]), 3)
@@ -1152,6 +1156,13 @@ class RecommendationEndpointTests(unittest.TestCase):
             page_one.json()["items"][0]["number_of_recommendations"],
             3,
         )
+        history_created_at = datetime.fromisoformat(
+            page_one.json()["items"][0]["created_at"]
+        )
+        self.assertEqual(
+            history_created_at.utcoffset(),
+            timezone.utc.utcoffset(history_created_at),
+        )
 
     def test_history_detail_returns_saved_ai_data_and_selection(self) -> None:
         created = self.create_recommendation()
@@ -1172,6 +1183,11 @@ class RecommendationEndpointTests(unittest.TestCase):
 
         self.assertEqual(detail.status_code, 200)
         detail_data = detail.json()
+        detail_created_at = datetime.fromisoformat(detail_data["created_at"])
+        self.assertEqual(
+            detail_created_at.utcoffset(),
+            timezone.utc.utcoffset(detail_created_at),
+        )
         self.assertEqual(detail_data["recipient_name"], "Father")
         self.assertEqual(detail_data["recipient_interests"], ["Gardening"])
         self.assertEqual(len(detail_data["recommendations"]), 3)

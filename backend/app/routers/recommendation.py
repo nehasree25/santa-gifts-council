@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.core.timestamps import as_utc
 from app.database.connection import get_db
 from app.models.gift_debate_entry import GiftDebateEntry
 from app.models.gift_session import GiftSession
@@ -243,6 +244,7 @@ async def recommend_gifts(
 
     return RecommendationResponse(
         session_id=session.id,
+        created_at=as_utc(session.created_at),
         recipient_name=session.recipient_name,
         recipient=RecipientSummary.model_validate(
             request.model_dump(

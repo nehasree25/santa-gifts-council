@@ -1,5 +1,6 @@
 """Validated API input and output models for gift recommendations."""
 
+from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -114,6 +115,7 @@ class RecommendationResponse(BaseModel):
     """Saved recommendations, one-round debate, and Santa's optional verdict."""
 
     session_id: int
+    created_at: datetime
     recipient_name: str
     recipient: RecipientSummary
     recommendations: list[GiftRecommendation] = Field(min_length=3, max_length=3)

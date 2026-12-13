@@ -166,6 +166,7 @@ generated on each request):
 ```json
 {
   "session_id": 1,
+  "created_at": "2026-12-14T01:52:13+00:00",
   "recipient_name": "Father",
   "recommendations": [
     {
@@ -198,6 +199,10 @@ generated on each request):
   ]
 }
 ```
+
+`created_at` is the session's database creation time, serialized with its UTC
+offset. History endpoints return the same timestamp; clients can render it in
+the viewer's local timezone.
 
 The service calls Groq's asynchronous chat-completions API with JSON response
 mode. All three elves receive the same recipient details as JSON data, while

@@ -59,13 +59,18 @@ function formatBudget(value: number, currency: string): string {
 }
 
 function formatDate(value: string): string {
-  const date = new Date(value)
+  const timestamp = /(?:Z|[+-]\d{2}:\d{2})$/i.test(value) ? value : `${value}Z`
+  const date = new Date(timestamp)
   if (Number.isNaN(date.getTime())) {
     return value
   }
   return new Intl.DateTimeFormat(undefined, {
-    dateStyle: 'medium',
-    timeStyle: 'short',
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+    timeZoneName: 'short',
   }).format(date)
 }
 
@@ -74,35 +79,6 @@ function ErrorNotice({ message }: { message: string }) {
     <div className="error-notice" role="alert">
       <span aria-hidden="true">✦</span>
       {message}
-    </div>
-  )
-}
-
-function GiftArtwork({
-  alt,
-  elfType,
-  large = false,
-}: {
-  alt: string
-  elfType: ElfType
-  large?: boolean
-}) {
-  return (
-    <div
-      className={`gift-art gift-art--${ELF_META[elfType].theme}${large ? ' gift-art--large' : ''}`}
-    >
-      <div className="gift-art-fallback" role="img" aria-label={`${alt} gift illustration`}>
-        <span className="gift-art-spark gift-art-spark--one" aria-hidden="true">
-          ✦
-        </span>
-        <span className="gift-art-box" aria-hidden="true">
-          🎁
-        </span>
-        <span className="gift-art-spark gift-art-spark--two" aria-hidden="true">
-          ✧
-        </span>
-        <span className="gift-art-caption">A little holiday magic</span>
-      </div>
     </div>
   )
 }
@@ -138,7 +114,6 @@ function RecommendationCard({
           <span className="elf-heart-sparkle">♡</span>
         )}
       </div>
-      <GiftArtwork alt={recommendation.gift_name} elfType={recommendation.elf_type} />
       <div className="recommendation-copy">
         <div className="gift-heading-row">
           <h3>{recommendation.gift_name}</h3>
@@ -220,11 +195,8 @@ function SantaVerdictPanel({
         </div>
         <div className="verdict-gift">
           <div className="verdict-gift-frame">
-            <GiftArtwork
-              alt={verdict.winning_gift_name}
-              elfType={verdict.winning_elf}
-              large
-            />
+            <span className="verdict-gift-kicker">Santa&apos;s selection</span>
+            <strong>{verdict.winning_gift_name}</strong>
           </div>
           <div className="winner-stamp">THE WINNER</div>
         </div>
@@ -307,14 +279,10 @@ function CouncilResults({
   return (
     <div className="results-page page-enter">
       <div className="results-toolbar">
-        {historyMode && onBack ? (
+        {historyMode && onBack && (
           <button className="text-button" type="button" onClick={onBack}>
             ← Back to history
           </button>
-        ) : (
-          <span className="session-chip">
-            Council session <span>#{result.session_id}</span>
-          </span>
         )}
         <button className="button button--light" type="button" onClick={onNewCouncil}>
           <span aria-hidden="true">＋</span> New council
@@ -322,11 +290,14 @@ function CouncilResults({
       </div>
 
       <header className="results-intro">
-        <p className="eyebrow">{historyMode ? 'A saved holiday memory' : 'The council has spoken'}</p>
         <h1>A gift for {result.recipient_name}</h1>
         <p>
           For {recipient.relationship.toLowerCase()} · {recipient.occasion} ·{' '}
           {formatBudget(recipient.budget, recipient.currency)}
+        </p>
+        <p className="result-timestamp">
+          Created{' '}
+          <time dateTime={result.created_at}>{formatDate(result.created_at)}</time>
         </p>
         <div className="interest-row">
           {recipient.recipient_interests.map((interest) => (
@@ -428,7 +399,9 @@ function GiftHistoryPage({
 
       {!loading && !error && history?.items.length === 0 && (
         <div className="empty-history">
-          <span className="empty-history-icon" aria-hidden="true">🎁</span>
+          <span className="empty-history-icon" aria-hidden="true">
+            <img src="/images/single_red_gift.png" alt="" />
+          </span>
           <h2>No saved councils yet</h2>
           <p>Your gift-finding sessions will appear here after the backend saves them.</p>
           <button className="button button--primary" type="button" onClick={onNewCouncil}>
@@ -454,11 +427,13 @@ function GiftHistoryPage({
                 onClick={() => onOpenSession(item.session_id)}
                 style={{ animationDelay: `${index * 60}ms` }}
               >
-                <span className="history-card-art" aria-hidden="true">🎁</span>
+                <span className="history-card-art" aria-hidden="true">
+                  <img src="/images/single_red_gift.png" alt="" />
+                </span>
                 <span className="history-card-main">
                   <span className="history-card-topline">
                     <strong>{item.recipient_name}</strong>
-                    <span>{formatDate(item.created_at)}</span>
+                    <time dateTime={item.created_at}>{formatDate(item.created_at)}</time>
                   </span>
                   <span className="history-card-meta">
                     {item.relationship} · {item.occasion} ·{' '}
@@ -663,10 +638,10 @@ function App() {
         <span>·</span><span>✦</span><span>·</span><span>✧</span><span>·</span>
         <span>❄</span><span>·</span><span>✦</span><span>·</span>
       </div>
-      <header className={`site-header${screen === 'home' ? ' site-header--hero' : ''}`}>
+      <header className="site-header">
         <button className="brand" type="button" onClick={startNewCouncil}>
           <span className="brand-mark" aria-hidden="true">
-            {screen === 'home' ? '🎁' : '✦'}
+            <img src="/images/single_red_gift.png" alt="" />
           </span>
           <span>Santa&apos;s <strong>Gift Council</strong></span>
         </button>
@@ -721,9 +696,17 @@ function App() {
               </div>
 
               <section className="form-section" aria-labelledby="form-heading">
+                <div className="form-decorations" aria-hidden="true">
+                  <img className="form-decoration form-decoration--bells" src="/images/balls.png" alt="" />
+                  <img className="form-decoration form-decoration--sticks" src="/images/sticks.png" alt="" />
+                </div>
+                <img className="form-decoration form-decoration--ship" src="/images/gifts_ship.png" alt="" />
+                <img className="form-decoration form-decoration--tree" src="/images/tree.png" alt="" />
                 <div className="form-intro">
                   <h2 id="form-heading">
-                    <span className="form-heading-gift" aria-hidden="true">🎁</span>
+                    <span className="form-heading-gift" aria-hidden="true">
+                      <img src="/images/single_red_gift.png" alt="" />
+                    </span>
                     Tell us who you&apos;re gifting for
                   </h2>
                   <p>The more you share, the more personal the council can be.</p>
@@ -825,24 +808,19 @@ function App() {
               </section>
 
               <div className="hero-decorations" aria-hidden="true">
-                <img className="hero-decoration hero-decoration--balls" src="/images/balls.png" alt="" />
-                <img className="hero-decoration hero-decoration--sticks" src="/images/sticks.png" alt="" />
-                <img className="hero-decoration hero-decoration--ship" src="/images/gifts_ship.png" alt="" />
-                <img className="hero-decoration hero-decoration--lamp" src="/images/lamp.png" alt="" />
-                <img className="hero-decoration hero-decoration--green-gift" src="/images/single_green_gift.png" alt="" />
+                <img className="hero-decoration hero-decoration--board" src="/images/gift_council_board.png" alt="" />
                 <span className="hero-twinkle hero-twinkle--one">✦</span>
                 <span className="hero-twinkle hero-twinkle--two">✧</span>
                 <span className="hero-twinkle hero-twinkle--three">✦</span>
               </div>
 
-              <div className="holiday-endcap" aria-hidden="true">
-                <img className="endcap-decoration endcap-decoration--board" src="/images/gift_council_board.png" alt="" />
-                <img className="endcap-decoration endcap-decoration--tree" src="/images/tree.png" alt="" />
-                <img className="endcap-decoration endcap-decoration--all-gifts" src="/images/all_gifts.png" alt="" />
-                <img className="endcap-decoration endcap-decoration--red-gift" src="/images/single_red_gift.png" alt="" />
-                <img className="endcap-decoration endcap-decoration--sticks" src="/images/sticks.png" alt="" />
-                <span className="endcap-sparkle endcap-sparkle--one">✧</span>
-                <span className="endcap-sparkle endcap-sparkle--two">✦</span>
+              <div className="holiday-endcap">
+                <img className="endcap-decoration endcap-decoration--lamp" src="/images/lamp.png" alt="" />
+                <blockquote className="endcap-quote">
+                  “The best gifts are wrapped in thoughtfulness.”
+                </blockquote>
+                <span className="endcap-sparkle endcap-sparkle--one" aria-hidden="true">✧</span>
+                <span className="endcap-sparkle endcap-sparkle--two" aria-hidden="true">✦</span>
               </div>
             </div>
           </section>
@@ -886,9 +864,11 @@ function App() {
         )}
       </main>
 
-      <footer className="site-footer">
-        <span>✦</span> Made for the joy of giving <span>✦</span>
-      </footer>
+      {screen !== 'home' && (
+        <footer className="site-footer">
+          <span>✦</span> Made for the joy of giving <span>✦</span>
+        </footer>
+      )}
     </div>
   )
 }

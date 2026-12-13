@@ -53,6 +53,7 @@ export interface SantaVerdict {
 
 export interface RecommendationResponse {
   session_id: number
+  created_at: string
   recipient_name: string
   recipient: RecipientSummary
   recommendations: GiftRecommendation[]
