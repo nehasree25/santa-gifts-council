@@ -164,7 +164,7 @@ The backend uses SQLite by default and stores the database in `backend/santa_gif
 | `DEBUG` | FastAPI debug mode | `True` |
 | `DATABASE_URL` | SQLAlchemy database URL | `sqlite:///./santa_gift_council.db` |
 | `FRONTEND_URL` | Allowed CORS frontend origin | `http://localhost:5173` |
-| `GROQ_API_KEY` | Groq API key | Empty |
+| `GROQ_API_KEY` | Groq API key | Not set (required) |
 | `GROQ_MODEL` | Groq model used for generated content | `openai/gpt-oss-20b` |
 
 ### Frontend
